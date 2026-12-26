@@ -39,8 +39,8 @@ Funcionan la música, los efectos, las partidas guardadas y los tres idiomas de 
   Series X y unos 10 en una Series S. Mientras tanto, un escenario puede tardar unos segundos más en entrar, o faltar un
   efecto un instante.
 * **Un solo mando.** Nadie lo ha probado con dos.
-* **La Series S está menos probada que la Series X**: hasta ahora con pulsaciones automáticas, no con el mando en la mano, y
-  nadie ha escuchado aún cómo suena.
+* **La Series S está menos probada que la Series X**: se ha jugado con el mando en la mano y se oye la música, pero allí
+  no se han recorrido todos los modos ni se ha probado con ocho luchadores.
 * **Solo la versión americana** (`AXFE01`), con la actualización 304.
 * Lo que necesita la pantalla táctil del GamePad, una 3DS o un amiibo se abre, y se queda esperando algo que no existe.
 

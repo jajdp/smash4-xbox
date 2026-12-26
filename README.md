@@ -38,8 +38,8 @@ American version's three languages work.
   pipelines, so the console builds them again each time the game is opened — in the background, for some 9 minutes on a Series X and
   some 10 on a Series S. Meanwhile a stage can take a few seconds longer to come in, or an effect can be missing for an instant.
 * **One controller.** Nobody has tried two.
-* **The Series S has been tested less than the Series X**: so far with scripted button presses, not with a controller in
-  hand, and nobody has listened to its sound yet.
+* **The Series S has been tested less than the Series X**: it has been played with a controller and its music heard, but
+  not every mode has been gone through there, and nobody has tried eight fighters.
 * **The American version only** (`AXFE01`), with update 304.
 * What needs the GamePad's touch screen, a 3DS or an amiibo opens, and waits for something that does not exist.
 
