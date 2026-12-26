@@ -2,148 +2,187 @@
 
 *(Español: [HOW-IT-WORKS.es.md](HOW-IT-WORKS.es.md))*
 
-What had to change, and why. If you only want to build it, read
-[INSTALL.md](INSTALL.md) instead.
+What had to change so that the game runs on an Xbox, and why. To build it, read [INSTALL.md](INSTALL.md) instead. The port is a
+**work in progress**: this describes version 0.4.0.
 
 ## The shape of the problem
 
-Smash4PC is a **static recompilation**: `cafe-recomp` reads the game's `.rpx` and emits one C++
-function per PowerPC function, and `runtime/` reimplements Cafe OS — threads, filesystem,
-`snd_core`, `vpad` — and turns GX2 into PM4, Latte registers, GLSL, SPIR-V and Vulkan. Nothing
-is interpreted.
+Smash4PC is a **static recompilation**: `cafe-recomp` reads the game's program and writes one C++ function per PowerPC
+function, and `runtime/` stands in for the Wii U's system — threads, files, sound, controllers — and turns its graphics
+library, GX2, into PM4 packets, GPU registers, GLSL, SPIR-V and Vulkan. Nothing is interpreted. So putting it on an Xbox is not
+“making the emulator run there”. It is four separate problems:
 
-That means an Xbox port is not "make the emulator run there". It is three separate problems:
+1. the program has to live in an **App Container**: no desktop functions, no command line, a read-only install folder;
+2. an Xbox has **no Vulkan**. Mesa's **Dozen** driver turns it into Direct3D 12, and this game trips over its bugs;
+3. the renderer asks Vulkan for things that **this** Direct3D 12 does not have;
+4. a console is not a PC: 5 GB for everything, no way to keep compiled shaders, and 16.6 ms per frame.
 
-1. the executable has to live in an **App Container** (no `user32`, no desktop APIs, no command
-   line, a read-only install folder);
-2. there is **no Vulkan** on an Xbox, so Vulkan has to become Direct3D 12 — that is **Dozen**,
-   Mesa's `microsoft-experimental` driver;
-3. the renderer asks Vulkan for things **this particular** Direct3D 12 does not have.
+## What the console says it has
 
-The third one is the interesting part, and the one that took a rewrite rather than a patch.
-
-## What the console actually reports
-
-Measured there, with a tiny UWP program before any of this was written. The GPU is
-`Microsoft Direct3D12 (SraKmd_arden)`, Vulkan **1.2.354**:
+Asked there, with a tiny UWP program, before writing any of this. The GPU calls itself `SraKmd_arden`, with Vulkan 1.2:
 
 | | |
 |---|---|
-| swapchain, `dynamic_rendering`, `synchronization2`, `timelineSemaphore`, BC formats | ✅ |
-| all four depth formats | ✅ (but see below — "supported" is not "creatable") |
-| **`VK_KHR_buffer_device_address`** | ❌ and the renderer required it |
-| **`VK_EXT_external_memory_host`** | ❌ (Dozen wants `ID3D12Device13` for it) |
-| `descriptor_indexing` | ❌ |
-| `maxStorageBufferRange` | **128 MiB** |
-| `maxMemoryAllocationSize` | **1024 MiB** — and MEM2 is 1024 MiB exactly |
+| Swapchain, `dynamic_rendering`, `synchronization2`, timeline semaphores, BC formats | Yes |
+| `VK_KHR_buffer_device_address` | **No**, and the renderer required it |
+| `VK_EXT_external_memory_host` | **No**: it is announced, and then `OpenExistingHeapFromAddress1` answers `E_INVALIDARG` |
+| `descriptor_indexing`, push descriptors, extended dynamic state | **No** |
+| `maxStorageBufferRange` | **128 MB** |
+| Enhanced barriers | **No**: Dozen takes its old path there, which nobody uses on a PC |
 
-An Xbox in Developer Mode reports **Feature Level 11_0** even though it is RDNA2, and Dozen gates
-`buffer_device_address` and `descriptor_indexing` on **Shader Model 6.6**. The WARP software
-device does have them, which is how you can tell the limit is the GPU driver and not Dozen.
+In Developer Mode a console reports Direct3D feature level 11_0 and a Shader Model below 6.6, RDNA2 or not, and Dozen ties the
+missing features to those.
 
-## 1. Life without `bufferDeviceAddress`
+**A Series X and a Series S call their GPU the same name.** To tell them apart, which is what the picture's resolution depends
+on, the program asks `GetGamingDeviceModelInformation`: `0x2F7A3DFF` is a Series X and draws at 3840×2160; `0x1D27FABB` is a
+Series S and draws at 2560×1440; anything else stays at 1920×1080.
 
-Every shader read or write of guest memory goes through three GLSL functions the translator
-emits — `gload`, `gstore`, `kc` — and the ABI's descriptor already travelled as a `uvec4`.
+## The renderer, without what the console lacks
 
-So the fix costs nothing at the call sites: `abi::Buffer` keeps its size and changes meaning,
-from `(addr_lo, addr_hi, size, stride)` to **`(offset, region, size, stride)`**, where `region`
-indexes an array of storage buffers bound at `abi::kGuestMemoryBinding`.
+**No GPU addresses in shaders.** Every shader access to the game's memory goes through three GLSL functions, `gload`,
+`gstore` and `kc`, and the descriptor they take already travelled as four numbers. It kept its size and changed its meaning, from
+`(address, address, size, stride)` to `(offset, region, size, stride)`, where `region` indexes an array of storage buffers. It
+does not need `descriptor_indexing`: the index comes from a uniform, which makes it dynamically uniform, and that is all
+Vulkan 1.0 asks for.
 
-It does **not** need `descriptor_indexing`: the index comes from a uniform, and that makes it
-*dynamically uniform*, which is all Vulkan 1.0 asks for when indexing an array of descriptors.
+**No shared memory.** On a PC the GPU reads the game's memory in place. Here there is a copy, the last 512 MB of the game's
+1,024, which is where the textures and the models are; whatever a draw reads outside of it travels with the draw. The next section
+is about keeping that copy right.
 
-## 2. Life without `VK_EXT_external_memory_host`
+**No more than 128 MB per buffer.** Each region is split into half-overlapping windows, one buffer each, all over the same
+allocation. Whatever the game names always fits whole in one of them. A desktop GPU allows 4 GB and never gives this away;
+`TTT2_STORAGE_BUFFER_RANGE=0x8000000` makes it pretend.
 
-Without it the guest's RAM cannot be handed to the GPU as-is. It has to be copied, and the
-question is how much.
+**Formats that do not exist.** “Supported” and “can be created” are different questions, and Dozen answers the first: a
+console says it has 16-bit depth and then needs zero bytes for an image of it. The port creates a test image of each format at
+startup. `R4G4`, `B5G6R5` and `R4G4B4A4` are unpacked to 8 bits per channel when they are uploaded. `R8_SRGB` and `R8G8_SRGB`
+fall back to their linear versions, without the gamma curve; nobody has checked yet whether that shows anywhere.
 
-What made it affordable is that **everything the GPU reads passes through one function**,
-`Renderer::buffer_descriptor`. That is the only place that has to flush. Around it:
+## Keeping the copy of the memory right
 
-* `GuestMemory::written()` — the game's own invalidation;
-* `gpu_wrote()` — the stream-out destination, which must **not** be refreshed;
-* `flush()` — before each draw, with a **256-byte page map** so only dirty pages travel.
+A bitmap says which pages, of 256 bytes, are out of date, and they are copied before the draw that reads them. Each of these
+rules was a visible bug before it was a rule:
 
-Two findings decided whether this was viable at all:
+* **Do not believe “everything changed”.** The game invalidates the whole cache once or twice per frame without saying what it
+  touched. Taking it literally meant copying 1,759 MB/s; believing only the calls that give a range, 12 MB/s.
+* **“I wrote here” is not “read this again”.** `GX2Invalidate` serves for both. The hand of the character selection is computed
+  by the GPU into a buffer the game then invalidates so that the next draw sees it. Taking that for a write by the processor
+  brought the old data on top, and the hand flickered.
+* **The notices apply in the order of the submissions, and the small ones carry their contents.** The game runs a frame and up
+  to 49 submissions ahead of whoever draws, and reuses the small blocks of its effects without waiting. Copying “what is there
+  now” gave a draw the data of the next one: bright shapes for a single frame, all over the screen. Each notice now waits for its
+  turn, and those under 4 KB keep a copy of what was there when they were given. The copies are dropped ten seconds after their
+  last use.
+* **The renderer writes too.** When it takes an image the GPU drew back to the game's memory, it has to tell the copy as well.
 
-* **Believing the whole-cache invalidations costs 148× the traffic.** The game issues **1.7
-  `GX2Invalidate` calls per frame with size `0xFFFFFFFF`**, which say nothing about what
-  changed. Taking them literally means re-copying everything the frame reads, every frame:
-  **1759 MB/s**. Believing only the ranged ones: **11.9 MB/s**, with 59.9 FPS at 444 draws. It is
-  the same bet the texture cache already made.
-* **A real hole in the renderer:** the retirement thread un-tiles render-target write-backs by
-  writing guest memory **with the CPU**, and told nobody. With shared memory that was harmless;
-  with copies, those bytes never arrived. It now reports through the same queue that orders the
-  notice against the draws.
+`TTT2_CHECK=1` compares, at every draw, what the shader is about to read with what the game had there when it asked for the draw.
+It is slow, and it is what finally found all of these: from 71 wrong reads in a minute of play to none.
 
-Safety net: `TTT2_GUEST_COPY=frame` marks everything stale once per frame (170 MB/s) if you
-suspect a missing invalidation.
+## Nothing compiled survives the session
 
-## 3. The one that was not on the list: 128 MiB per storage buffer
+A pipeline is a set of shaders plus its state, turned into the GPU's own code. Direct3D 12 has three ways to keep it from one
+session to the next, and in Developer Mode all three fail: `GetCachedBlob` and `CreatePipelineLibrary` with
+`DXGI_ERROR_DEVICE_REMOVED`, `ShaderCacheControl` with `E_INVALIDARG`. The game uses about 4,800. Creating them as they came up
+meant stops of up to nineteen seconds. So:
 
-Direct3D 12 lets a shader see `1 << D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP` = **128 MiB**
-of a buffer. MEM2 is **1 GiB**. This also broke change 1, which had already been declared done —
-an RTX 4080 has a 4 GiB limit and never tells you.
+* **What can be kept is kept**: the translation of each shader to SPIR-V, and the list of pipelines with the order in which they
+  were last used.
+* **They are prepared in the background from the moment the game opens**, the last ones used first, with up to four threads below the game's
+  own. If a match is dropping frames, one thread.
+* **A draw whose pipeline is not ready is skipped**, not waited for, and its pipeline jumps the queue. The exception is a picture
+  the game draws once and keeps, such as a Mii's portrait: skipping that one would leave it blank for good.
+* **A new scene is not shown half drawn.** After a loading screen, frames with holes in them are held back until they are
+  complete, six seconds at most. The longer a scene has been on screen, the more it takes to stop it, so that a stray effect
+  never freezes a match.
+* **Dozen compiles more than four times faster**: 603 ms per pipeline before, 136 after. Most of it is in how it writes a read
+  of memory. A shader that checks its own bounds became hundreds of tiny branches that the console's compiler choked on.
 
-The way out costs nothing in the shader, because the ABI already indexes an array: each region is
-split into **half-overlapping windows**, one `VkBuffer` per window, **all bound to the same
-allocation** at different offsets (`vkBindBufferMemory` with an offset; Dozen implements that
-with `CreatePlacedResource`). Any object that fits in half a window is wholly inside some window.
-MEM2 comes out as 16 windows of 128 MiB.
+## 5 GB for everything
 
-> ⚠ `maxMemoryAllocationSize` is 1024 MiB and MEM2 is 1024 MiB exactly: it fits with no margin.
-> A larger region would have to split the **allocation** too, not only the windows.
+Without the `expandedResources` capability in its manifest a program gets about 2.6 GB, and this one does not fit; with it,
+5 GB. Going over means being closed on the spot, without a message. Textures and render targets that have not been used for
+20 seconds are dropped, 3 when memory is short; shader code is read back from disk when a pipeline is created, and dropped; and
+the background preparation stops when there is no room left.
 
-You can try all three limits on a desktop GPU before touching the console:
-`TTT2_NO_EXTERNAL_MEMORY_HOST=1` and `TTT2_STORAGE_BUFFER_RANGE=0x8000000`.
+`os/heap.cpp` stands in for the Wii U's memory allocator, and used to try the free holes one at a time. A stage with 30,000 of
+them took eleven seconds longer to load than the rest. The holes are now indexed by what fits in them, and the answer is still the
+same hole, so that nothing the game keeps in memory changes place.
 
-## 4. Formats Direct3D 12 does not have
+## Sound, Miis and the console's own files
 
-"Supported" and "creatable" are different questions, and Dozen answers the first one.
-`vkGetPhysicalDeviceFormatProperties` can return a usable set of features for a format whose
-image Direct3D 12 then refuses to allocate — the refusal arrives as
-`VkMemoryRequirements::size == UINT64_MAX`, or as `0`.
+* **Sound.** `os/ax.cpp` mixes 96 voices, 3 ms at a time. The game has to see each voice as the *previous* block left it: the
+  Game Boy emulator it carries inside writes its samples right there, and with the up-to-date position it came out chopped. The
+  three emulators of the Masterpieces use a mixer, `snd_user`, that Smash4PC had left empty.
+* **Miis.** A Mii's head is put together by a library inside the game, from two files of the console's system. It had never
+  drawn anything: it could not create its database, the translator did not know the format of its normals, and the portrait it
+  leaves in the save file is read by the processor, so the image has to be brought back to the game's memory.
+* **Region.** The game asks the console where it is from. The answer used to be Europe, which is not on an American disc, and
+  dates came out as 0/0/1986.
+* **What does not exist here** answers something the game can live with: no 3DS nearby, a GamePad that is switched on, an empty
+  list of forbidden words.
 
-So the port checks by **creating a test image** and looking at the size, and at startup it prints
-the list of formats this driver does not have. On the console that list is:
+## Inside the App Container
 
-```
-R8_SRGB, R4G4_UNORM_PACK8, R8G8_SRGB, B5G6R5_UNORM_PACK16
-```
-
-* **`R8_SRGB`, `R8G8_SRGB`** — no DXGI equivalent. They fall back to UNORM: the gamma curve is
-  lost, the image is not.
-* **`R4G4_UNORM_PACK8`** — two 4-bit channels in a byte. Becomes `R8G8_UNORM`, unpacked on
-  upload: each nibble to its own byte, ×17 so `0xF` reaches `0xFF`.
-* **`B5G6R5_UNORM_PACK16`** — used for a full-screen render target. Becomes `R8G8B8A8_UNORM`,
-  unpacked the same way. More precision than the guest had, not less. A target that is unpacked
-  is never written back to guest memory, which is the existing rule for widened formats.
-
-## 5. Inside the App Container
-
-| Problem | What the patch does |
+| Problem | What the port does |
 |---|---|
-| No command line | The dump's folders come from `LocalState\Smash4\rutas.txt`, one argument per line. `LocalState\Smash4\entorno.txt` sets environment variables the same way |
-| The install folder is **read only** | Saves, shader cache and the log are forced to `LocalState` with `_putenv_s` before the runtime starts. ⚠ `SDL_setenv_unsafe` is not enough: it writes SDL's own table and `std::getenv` never sees it |
-| A failed `freopen` **closes stderr** | and then the process dies with no trace. `_dup`/`_dup2` keep a rescue copy |
-| `GetClientRect` has to answer | Mesa's WSI measures the window with it and declares the surface lost if it fails. The stub asks the executable, which exports `uwp_get_width` / `uwp_get_height` |
-| The CoreWindow has thread affinity | The Vulkan surface is created **on the CoreWindow's own thread**, through a request and a condition variable |
-| The Device Portal gives up near 256 MB | `partir-volcado.ps1` splits the two big archives, and the VFS serves `x.000` + `x.parteN` as one file |
-| `/APPCONTAINER` | Without that bit the package will not install. `empaquetar.ps1` checks the header before building anything |
+| No command line | The dump is looked for in `LocalState\Smash4`, in `game`, `update` and `dlc`. A text file there, `rutas.txt`, takes the same arguments as the PC version instead, one per line: that is how mods are added. `entorno.txt` sets environment variables |
+| The install folder is read-only | Saves, cache and log go to `LocalState\Smash4`. `SDL_setenv_unsafe` is not enough to say so: it writes to SDL's table, and `std::getenv` never sees it. It takes `_putenv_s` |
+| No `vulkan-1.dll`, and no registry where a loader could find the driver | rpcs3-xbox's `vkshim` loads Dozen from the package and passes every call on to it |
+| Dozen imports `user32`, `gdi32` and `shell32` | `src/mesa_sysstubs.c` answers for them, so that they never reach the import table. What is not allowed is the table, not the code |
+| The window belongs to one thread | The Vulkan surface is created there, on request |
+| The portal does not take files of more than some 256 MB | The game's file system serves `dt00.000`, `dt00.001`… as a single `dt00` |
+| The Guide button never reaches the game | LB + RB + View opens the port's menu, and R3 the FPS counter |
+| The finished picture can only be copied to the screen, not drawn on it with a shader, as on a PC | The counter and the menu, which that shader used to blend in, go on top afterwards, with one triangle |
 
-## 6. Why you debug this on the PC
+## Twelve bugs in Dozen
 
-Dozen on a desktop GPU is the same driver, and the Direct3D 12 runtime that rejects a malformed
-command list is the same code. A round trip to the console — package, install, launch, download
-the log — is eight minutes; on the PC it is one.
+All in `patches/mesa-dozen-xbox.patch`, over Mesa 26.2.6, and none of them sent upstream yet. Most appear only where the hardware lacks
+something that every desktop GPU has, which is why they had survived.
 
-Two of the three Mesa bugs were found that way in minutes. The third only happens on AMD
-hardware, so the patch makes the D3D12 **InfoQueue** dump to stderr when `Close()` fails, and
-that works on the console too. With `DZN_DEBUG=d3d12` the console printed, in one line, the
-thing nobody would have guessed:
+| # | What happened | Why |
+|---|---|---|
+| 1 | Nothing was ever drawn | `SetViewInstanceMask` was called on hardware without view instancing. The runtime rejects it and the whole command list with it |
+| 2 | No swapchain | The Win32 path needs a desktop window. With a UWP window it takes `CreateSwapChainForCoreWindow` |
+| 3 | The driver did not start | `dxil.dll` was loaded with `LoadLibrary`, which does not find a packaged file |
+| 4 | Black stages | 16-bit types were lowered only if the program had asked for them. A SPIR-V can carry them anyway, the shader is then rejected, and Direct3D 12 runs the draw **with an empty pipeline: it paints nothing and reports nothing** |
+| 5 | Missing draws | A pipeline with variants never bound the one it had just built: the return value was thrown away |
+| 6 | Missing draws, at random | `vkBeginCommandBuffer` did not forget the previous recording's pipeline, although the command list had |
+| 7 | A crash on the first triangle fan | Its emulation, like that of indirect draws, replaces the pipeline with one of its own and does not ask for the real one again |
+| 8 | A dark patch, bottom right | With the old barriers, an image in `GENERAL` was drawn to and copied while still in the `COMMON` state, and the copy read it before the last blocks had reached memory |
+| 9 | Layers in the wrong state | A transition that does not cover every level of an image skipped every other layer |
+| 10 | Depth copied before it was ready | A buffer that had just been written by a copy was read by the next one without anything in between |
+| 11 | Garbage in new render targets | Memory taken from a heap starts with whatever it held, compression data included, and has to be discarded first |
+| 12 | Imported memory was refused | `vkBindBufferMemory2` prepared the right description and passed the old one |
 
-```
-D3D12 #1095: ID3D12CommandList::SetViewInstanceMask: Device does not support view instancing.
-Hardware tier is D3D12_VIEW_INSTANCING_TIER_NOT_SUPPORTED.
-```
+Besides speed (above), the patch creates the variants of a pipeline along with it, not in the middle of a draw, and only where a
+draw can need them.
+
+## Finding out what is wrong
+
+On the console there is no debugger and no command line. One line in `entorno.txt` turns each of these on when the game opens,
+and what they say comes back with `py smash4-xbox\tools\consola.py <address> bajar smash.log`:
+
+| Line | What it gives |
+|---|---|
+| `DZN_DEBUG=d3d12` and `DZN_DUMP_MESSAGES=1` | Everything Direct3D 12's own validator has to say about every command list. **The most useful of all**: a draw can be accepted and paint nothing, and this is then the only place that says why. It went from 147,332 warnings in a session to 1 |
+| `DZN_TRACE_DRAWS=500` | The first 500 draws as Direct3D 12 gets them |
+| `DZN_PSO_STATS=1` | How many pipelines were created, how long they took and how many of them in the middle of a draw |
+| `MESA_TRACE_ERRORS=1` | The file and the line where each Mesa error was born |
+| `TTT2_CHECK=1` | The check on the copy of the memory, above |
+| `TTT2_TRACE_HOLD=1` | Which scenes were held back, and for how long |
+| `TTT2_TRACE_FS=1` | Every file the game opens |
+| `TTT2_SUBMIT_EVERY=1` | One submission per draw, so that each warning lands next to the draw that caused it |
+| `TTT2_VS_FIJO=<hash>`, `TTT2_PS_FIJO=<hash>` | That vertex shader draws a triangle over the whole screen; that pixel shader paints magenta. The way to know which half of a wrong draw is wrong |
+
+They all slow the game down: measure FPS without them. Some names are in Spanish because the port was written in Spanish.
+
+**On the PC.** Dozen can be built for the desktop too, with `compilar-dozen.ps1 -Escritorio`, and the PC version of the game runs on it
+when `VK_DRIVER_FILES` points at the file that script names at the end. The round trip is a minute instead of several, and
+these make a PC behave more like a console: `TTT2_NO_EXTERNAL_MEMORY_HOST=1`, `TTT2_STORAGE_BUFFER_RANGE=0x8000000`,
+`TTT2_NO_D16=1` and `TTT2_NO_4444=1`. In 0.4.0 that build has only been compiled, not played: what is above was measured on
+the consoles.
+
+## Things that look like bugs and are the game's
+
+The title screen is silent, because its tune belongs to a video. A fighter's portrait turns see-through when somebody stands
+behind it. Halberd begins in the dark. In Wii Fit Studio the back wall is plain until “GO!”.

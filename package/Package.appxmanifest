@@ -1,27 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Replace every CHANGE-ME before packaging:
-       * Name        a package name of your own
-       * Publisher   must match the subject of YOUR signing certificate, exactly
-       * PhoneProductId  any GUID you generate
-     tools/empaquetar.ps1 writes Version from its -Version parameter. -->
+<!-- Nothing to edit here. tools/empaquetar.ps1 fills in Publisher with the subject of YOUR signing certificate (Windows
+     wants the two to be identical) and Version with its -Version. -->
 <Package
   xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
-  xmlns:mp="http://schemas.microsoft.com/appx/2014/phone/manifest"
   xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
-  IgnorableNamespaces="uap mp">
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap rescap">
 
   <Identity
-    Name="CHANGE-ME-Smash4-Recomp"
-    Publisher="CN=CHANGE-ME"
-    Version="0.1.0.0"
+    Name="Smash4-Recomp"
+    Publisher="CN=FILLED-IN-WHEN-PACKAGING"
+    Version="0.4.0.0"
     ProcessorArchitecture="x64" />
-
-  <mp:PhoneIdentity PhoneProductId="CHANGE-ME-00000000-0000-0000-0000-000000000000"
-                    PhonePublisherId="00000000-0000-0000-0000-000000000000"/>
 
   <Properties>
     <DisplayName>Smash 4 Recomp</DisplayName>
-    <PublisherDisplayName>CHANGE-ME</PublisherDisplayName>
+    <PublisherDisplayName>Smash 4 Recomp</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
   </Properties>
 
@@ -42,7 +36,7 @@
         DisplayName="Smash 4 Recomp"
         Square150x150Logo="Assets\Square150x150Logo.png"
         Square44x44Logo="Assets\Square44x44Logo.png"
-        Description="Super Smash Bros. for Wii U, statically recompiled by Smash4PC, as a UWP package for an Xbox in Developer Mode, with Vulkan on Direct3D 12"
+        Description="Smash4PC, the static recompilation, as a UWP package for an Xbox in Developer Mode, with Vulkan on Direct3D 12"
         BackgroundColor="transparent">
         <uap:SplashScreen Image="Assets\SplashScreen.png" />
         <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png"/>
@@ -51,9 +45,10 @@
   </Applications>
 
   <Capabilities>
-    <!-- Only what the runtime's netplay uses. Drop both if you do not want it reaching the
-         network at all. -->
     <Capability Name="internetClient" />
     <Capability Name="privateNetworkClientServer" />
+    <!-- Without this one the console gives a packaged program about 2.6 GB of memory, and the game does not fit; with it,
+         5 GB. Leave it in. -->
+    <rescap:Capability Name="expandedResources" />
   </Capabilities>
 </Package>

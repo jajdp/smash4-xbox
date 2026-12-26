@@ -8,40 +8,36 @@ typedef unsigned long long u64;
 	u64 name(void) { return (u64)(value); } \
 	void* __imp_##name = (void*)&name;
 
-/* GetClientRect NO puede ser un stub que devuelva cero.
+/* GetClientRect can NOT be a stub that returns zero.
  *
- * El WSI de Windows de Mesa mide la ventana con esta llamada y, si falla, da la superficie
- * por perdida:
+ * Mesa's Windows WSI measures the window with this call and, if it fails, gives the surface up
+ * for lost:
  *
  *     if (!GetClientRect(surface->hwnd, &win_rect))
  *        return VK_ERROR_SURFACE_LOST_KHR;          // wsi_common_win32.cpp
  *
- * En una Xbox no hay ventanas Win32 que medir: lo que hay es una CoreWindow, y quien la
- * conoce es el ejecutable. Asi que se le pregunta a el, por dos funciones que exporta —
- * `uwp_get_width` y `uwp_get_height` —, y se contesta que si. Sin esto, `hwnd` da igual lo
- * que valga (un puntero a la CoreWindow, un 1): la primera consulta de capacidades falla y
- * no hay imagen.
- *
- * Es la misma pieza que usa el port de Monster Hunter Portable 3rd, que ya juega en esta
- * consola con Dozen. */
+ * On an Xbox there are no Win32 windows to measure: there is a CoreWindow, and the one that
+ * knows it is the executable. So it is asked, through two functions it exports -- uwp_get_width
+ * and uwp_get_height -- and the answer is yes. Without this it makes no difference what `hwnd`
+ * holds: the first query of the surface's capabilities fails and there is no picture. */
 
 typedef struct { long left, top, right, bottom; } uwp_rect;
 typedef unsigned int (*uwp_size_fn)(void);
 
-/* De kernel32, que si esta en el contenedor. Se declaran a mano para no arrastrar windows.h. */
+/* From kernel32, which the container does have. Declared by hand so as not to drag windows.h in. */
 void* __stdcall GetModuleHandleW(const unsigned short* name);
 void* __stdcall GetProcAddress(void* module, const char* name);
 
 static uwp_size_fn uwp_width_fn;
 static uwp_size_fn uwp_height_fn;
-static int uwp_buscadas;
+static int uwp_looked;
 
-static void uwp_buscar_tamano(void)
+static void uwp_look_for_size(void)
 {
 	void* exe;
-	if (uwp_buscadas)
+	if (uwp_looked)
 		return;
-	uwp_buscadas = 1;
+	uwp_looked = 1;
 	exe = GetModuleHandleW(0);
 	if (exe == 0)
 		return;
@@ -54,7 +50,7 @@ int __stdcall GetClientRect(void* hwnd, uwp_rect* rect)
 	(void)hwnd;
 	if (rect == 0)
 		return 0;
-	uwp_buscar_tamano();
+	uwp_look_for_size();
 	rect->left = 0;
 	rect->top = 0;
 	rect->right = uwp_width_fn ? (long)uwp_width_fn() : 1920;

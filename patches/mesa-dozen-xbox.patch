@@ -1,24 +1,174 @@
+diff --git a/src/compiler/nir/nir_opt_peephole_select.c b/src/compiler/nir/nir_opt_peephole_select.c
+index 79c8431..d5eba72 100644
+--- a/src/compiler/nir/nir_opt_peephole_select.c
++++ b/src/compiler/nir/nir_opt_peephole_select.c
+@@ -151,6 +151,14 @@ block_check_for_allowed_instrs(nir_block *block, unsigned *count,
+                return false;
+             break;
+ 
++         case nir_intrinsic_vulkan_resource_index:
++         case nir_intrinsic_vulkan_resource_reindex:
++         case nir_intrinsic_load_vulkan_descriptor:
++            /* These only name a descriptor, they never touch the memory behind it. */
++            if (!alu_ok || !options->indirect_load_ok)
++               return false;
++            break;
++
+          case nir_intrinsic_masked_swizzle_amd:
+          case nir_intrinsic_quad_swizzle_amd:
+             if (!nir_intrinsic_fetch_inactive(intrin))
+diff --git a/src/microsoft/compiler/dxil_nir.c b/src/microsoft/compiler/dxil_nir.c
+index 25a844c..a83b7f9 100644
+--- a/src/microsoft/compiler/dxil_nir.c
++++ b/src/microsoft/compiler/dxil_nir.c
+@@ -3043,3 +3043,66 @@ dxil_nir_pad_tes_input_signature(nir_shader *tes, const nir_shader *tcs)
+ 
+    return added;
+ }
++
++static bool
++speculate_ssbo_load(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   if (intr->intrinsic != nir_intrinsic_load_ssbo)
++      return false;
++
++   enum gl_access_qualifier access = nir_intrinsic_access(intr);
++   if (!(access & ACCESS_CAN_REORDER) || (access & (ACCESS_VOLATILE | ACCESS_CAN_SPECULATE)))
++      return false;
++
++   nir_intrinsic_set_access(intr, access | ACCESS_CAN_SPECULATE);
++   return true;
++}
++
++/* D3D12 checks the bounds of every read that goes through a descriptor: past the end of the view
++ * it gives zero, it never faults. A read from memory the shader does not write can then run even
++ * when the condition that guards it is false, and that is what nir_opt_peephole_select needs to
++ * know to turn the branch into a select. Without this, a shader that checks its own bounds
++ * before each read ends up with a basic block or two per word, which the drivers take very long
++ * to compile and which hides consecutive reads from nir_opt_load_store_vectorize. */
++bool
++dxil_nir_speculate_ssbo_loads(nir_shader *shader)
++{
++   return nir_shader_intrinsics_pass(shader, speculate_ssbo_load, nir_metadata_all, NULL);
++}
++
++static bool
++zero_descriptor_offset(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   if (intr->intrinsic != nir_intrinsic_load_vulkan_descriptor || intr->def.num_components < 2)
++      return false;
++   nir_intrinsic_instr *index = nir_src_as_intrinsic(intr->src[0]);
++   if (!index || index->intrinsic != nir_intrinsic_vulkan_resource_index)
++      return false;
++
++   nir_def *zero = NULL;
++   bool progress = false;
++   nir_foreach_use_safe(use, &intr->def) {
++      if (nir_src_is_if(use) || nir_src_use_instr(use)->type != nir_instr_type_alu)
++         continue;
++      nir_alu_src *src = container_of(use, nir_alu_src, src);
++      nir_alu_instr *alu = nir_instr_as_alu(nir_src_use_instr(use));
++      if (nir_ssa_alu_instr_src_components(alu, src - alu->src) != 1 || src->swizzle[0] != 1)
++         continue;
++      if (!zero) {
++         b->cursor = nir_after_instr(&intr->instr);
++         zero = nir_imm_intN_t(b, 0, intr->def.bit_size);
++      }
++      nir_src_rewrite(use, zero);
++      src->swizzle[0] = 0;
++      progress = true;
++   }
++   return progress;
++}
++
++/* The second component of a descriptor, the offset into the buffer, is always zero: that is what
++ * nir_to_dxil emits for it. Told only there, every address of the shader begins with "0 + ". */
++bool
++dxil_nir_opt_descriptor_offset(nir_shader *shader)
++{
++   return nir_shader_intrinsics_pass(shader, zero_descriptor_offset, nir_metadata_control_flow, NULL);
++}
+diff --git a/src/microsoft/compiler/dxil_nir.h b/src/microsoft/compiler/dxil_nir.h
+index 309c5d2..bba7d88 100644
+--- a/src/microsoft/compiler/dxil_nir.h
++++ b/src/microsoft/compiler/dxil_nir.h
+@@ -35,6 +35,10 @@ extern "C" {
+ bool dxil_nir_lower_8bit_conv(nir_shader *shader);
+ bool dxil_nir_lower_16bit_conv(nir_shader *shader);
+ bool dxil_nir_algebraic(nir_shader *shader);
++bool dxil_nir_opt_raw_buffer_address(nir_shader *shader);
++bool dxil_nir_split_zero_compare(nir_shader *shader);
++bool dxil_nir_opt_descriptor_offset(nir_shader *shader);
++bool dxil_nir_speculate_ssbo_loads(nir_shader *shader);
+ bool dxil_nir_lower_fquantize2f16(nir_shader *shader);
+ bool dxil_nir_lower_constant_to_temp(nir_shader *shader);
+ bool dxil_nir_flatten_var_arrays(nir_shader *shader, nir_variable_mode modes);
+diff --git a/src/microsoft/compiler/dxil_nir_algebraic.py b/src/microsoft/compiler/dxil_nir_algebraic.py
+index ef4ffe0..bc988ed 100644
+--- a/src/microsoft/compiler/dxil_nir_algebraic.py
++++ b/src/microsoft/compiler/dxil_nir_algebraic.py
+@@ -98,6 +98,28 @@ algebraic_ops = [
+   (('b2b1', 'a'), ('ine', ('b2i32', a), 0)),
+ ]
+ 
++# Reads of a word at any byte address turn into "address & ~3". Take the constant out of the
++# mask, so that the reads of consecutive words are seen as such: they share the base and differ
++# in a constant, which is what CSE and nir_opt_load_store_vectorize look for.
++raw_buffer_address = [
++  (('iand', ('iadd', a, '#b(is_unsigned_multiple_of_4)'), -4), ('iadd', ('iand', a, -4), b)),
++  (('iand', ('iadd', a, ('iadd', b, '#c(is_unsigned_multiple_of_4)')), -4), ('iadd', ('iand', ('iadd', a, b), -4), c)),
++  (('iand', ('iadd', a, '#b(is_unsigned_multiple_of_4)'), 3), ('iand', a, 3)),
++  (('iand', ('iadd', a, ('iadd', b, '#c(is_unsigned_multiple_of_4)')), 3), ('iand', ('iadd', a, b), 3)),
++  (('ishl', ('ubfe', a, 4, 28), 4), ('iand', a, -16)),
++]
++
++# nir_opt_algebraic turns "a or b is zero" into a comparison of the smaller of their absolute
++# values, which costs nothing extra where those are source modifiers. In DXIL they are three
++# calls, and unlike "a is zero" the result is not shared by the other products of a. For after
++# the last nir_opt_algebraic, which would undo it.
++zero_compare = [
++  (('feq', ('fmin', 'a(is_not_negative)', 'b(is_not_negative)'), 0.0), ('ior', ('feq', a, 0.0), ('feq', b, 0.0))),
++  (('fneu', ('fmin', 'a(is_not_negative)', 'b(is_not_negative)'), 0.0), ('iand', ('fneu', a, 0.0), ('fneu', b, 0.0))),
++  (('feq', ('fabs', a), 0.0), ('feq', a, 0.0)),
++  (('fneu', ('fabs', a), 0.0), ('fneu', a, 0.0)),
++]
++
+ no_16bit_conv += [
+   (('f2f32', ('u2u16', 'a@32')), ('unpack_half_x_dxil', a)),
+   (('u2u32', ('f2f16_rtz', 'a@32')), ('pack_half_2x16_split', 'a', 0)),
+@@ -122,6 +144,10 @@ def run():
+                                       no_16bit_conv).render())
+     print(nir_algebraic.AlgebraicPass("dxil_nir_algebraic",
+                                       algebraic_ops).render())
++    print(nir_algebraic.AlgebraicPass("dxil_nir_opt_raw_buffer_address",
++                                      raw_buffer_address).render())
++    print(nir_algebraic.AlgebraicPass("dxil_nir_split_zero_compare",
++                                      zero_compare).render())
+ 
+ if __name__ == '__main__':
+     main()
 diff --git a/src/microsoft/compiler/dxil_validator.cpp b/src/microsoft/compiler/dxil_validator.cpp
-index fab8c85..acde260 100644
+index fab8c85..642f6ba 100644
 --- a/src/microsoft/compiler/dxil_validator.cpp
 +++ b/src/microsoft/compiler/dxil_validator.cpp
-@@ -27,16 +27,54 @@ extern "C" {
+@@ -27,16 +27,59 @@ extern "C" {
  extern IMAGE_DOS_HEADER __ImageBase;
  }
  
 +
-+/* --- UWP: LoadLibraryA no esta permitida en el contenedor ------------------------------
++/* --- UWP: LoadLibraryA is not allowed inside the container -------------------------------
 + *
-+ * Una app empaquetada solo puede cargar bibliotecas de su propio paquete
-+ * (LoadPackagedLibrary) o del sistema (LoadLibraryExW + LOAD_LIBRARY_SEARCH_SYSTEM32).
-+ * DXIL.dll viaja en el paquete y DXGI.DLL es del sistema, asi que se prueban los dos. */
++ * A packaged app may only load libraries from its own package (LoadPackagedLibrary) or from the
++ * system (LoadLibraryExW + LOAD_LIBRARY_SEARCH_SYSTEM32). DXIL.dll travels in the package and
++ * DXGI.DLL is the system's, so both are tried. */
 +#include <stdio.h>
 +
++#if defined(MESA_WSI_UWP) && MESA_WSI_UWP
 +static HMODULE uwp_cargar(const char *nombre)
 +{
-+   /* El paquete puede traer el archivo con otra caja que la que pide quien lo busca
-+    * («dxil.dll» contra «DXIL.dll»), y LoadPackagedLibrary no perdona eso. Se prueban las
-+    * tres grafias, y despues el sistema, que es de donde viene DXGI. */
++   /* The package may carry the file with a different case from the one asked for ("dxil.dll" against
++    * "DXIL.dll"), and LoadPackagedLibrary does not forgive that. The three spellings are tried, and
++    * then the system, which is where DXGI comes from. */
 +   char copia[260];
 +   wchar_t ancho[260];
 +   HMODULE m = NULL;
@@ -37,12 +187,16 @@ index fab8c85..acde260 100644
 +      if (m == NULL)
 +         m = LoadLibraryExW(ancho, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
 +      if (m != NULL)
-+         fprintf(stderr, "dzn: %s cargada como %s\n", nombre, copia);
++         fprintf(stderr, "dzn: %s loaded as %s\n", nombre, copia);
 +   }
 +   if (m == NULL)
-+      fprintf(stderr, "dzn: NO pude cargar %s (ni en el paquete ni en el sistema)\n", nombre);
++      fprintf(stderr, "dzn: could NOT load %s (neither from the package nor from the system)\n", nombre);
 +   return m;
 +}
++#else
++/* On a desktop, as always. */
++#define uwp_cargar(name) LoadLibraryA(name)
++#endif
 +
  static HMODULE
  load_dxil_mod()
@@ -60,7 +214,7 @@ index fab8c85..acde260 100644
  #endif
     if (mod)
        return mod;
-@@ -199,7 +237,7 @@ dxil_create_validator(const void *ctx)
+@@ -199,7 +242,7 @@ dxil_create_validator(const void *ctx)
      * will fail on most end-users install. So we do not error out if this
      * fails.
      */
@@ -69,30 +223,384 @@ index fab8c85..acde260 100644
     if (val->dxcompiler_mod) {
        /* If we managed to load dxcompiler.dll, but either don't find
         * DxcCreateInstance, or fail to create IDxcLibrary or
+diff --git a/src/microsoft/compiler/nir_to_dxil.c b/src/microsoft/compiler/nir_to_dxil.c
+index d8522a1..bc6271d 100644
+--- a/src/microsoft/compiler/nir_to_dxil.c
++++ b/src/microsoft/compiler/nir_to_dxil.c
+@@ -152,6 +152,7 @@ nir_options = {
+       nir_lower_dround_even,
+    .lower_uniforms_to_ubo = true,
+    .max_unroll_iterations = 32, /* arbitrary */
++   .max_unroll_iterations_aggressive = 128, /* loops that become straight-line code */
+    .force_indirect_unrolling = (nir_var_shader_in | nir_var_shader_out),
+    .lower_device_index_to_zero = true,
+    .support_16bit_alu = true,
+@@ -565,6 +566,7 @@ struct ntd_context {
+    void *ralloc_ctx;
+    const struct nir_to_dxil_options *opts;
+    struct nir_shader *shader;
++   struct hash_table *range_ht; /* for nir_unsigned_upper_bound */
+ 
+    struct dxil_module mod;
+ 
+@@ -2299,10 +2301,12 @@ emit_shift(struct ntd_context *ctx, nir_alu_instr *alu,
+             op1_bit_size < op0_bit_size ? DXIL_CAST_ZEXT : DXIL_CAST_TRUNC;
+          op1 = dxil_emit_cast(&ctx->mod, cast_op, type, op1);
+       }
+-      op1 = dxil_emit_binop(&ctx->mod, DXIL_BINOP_AND,
+-                            op1,
+-                            dxil_module_get_int_const(&ctx->mod, shift_mask, op0_bit_size),
+-                            0);
++      nir_scalar amount = nir_get_scalar(alu->src[1].src.ssa, alu->src[1].swizzle[0]);
++      if (nir_unsigned_upper_bound(ctx->shader, ctx->range_ht, amount) > shift_mask)
++         op1 = dxil_emit_binop(&ctx->mod, DXIL_BINOP_AND,
++                               op1,
++                               dxil_module_get_int_const(&ctx->mod, shift_mask, op0_bit_size),
++                               0);
+    } else {
+       uint64_t val = nir_scalar_as_uint(
+          nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), 1));
+@@ -6329,13 +6333,15 @@ optimize_nir(struct nir_shader *s, const struct nir_to_dxil_options *opts)
+       NIR_PASS(progress, s, nir_opt_cse);
+ 
+       nir_opt_peephole_select_options peephole_select_options = {
+-         .limit = 8,
++         /* Enough for a read of a word at any byte address, bounds check included. */
++         .limit = 24,
+          .indirect_load_ok = true,
+          .expensive_alu_ok = true,
+       };
+       NIR_PASS(progress, s, nir_opt_peephole_select, &peephole_select_options);
+       NIR_PASS(progress, s, nir_opt_algebraic);
+       NIR_PASS(progress, s, dxil_nir_algebraic);
++      NIR_PASS(progress, s, dxil_nir_opt_raw_buffer_address);
+       if (s->options->lower_int64_options)
+          NIR_PASS(progress, s, nir_lower_int64);
+       NIR_PASS(progress, s, nir_lower_alu);
+@@ -6604,6 +6610,12 @@ nir_to_dxil(struct nir_shader *s, const struct nir_to_dxil_options *opts,
+       goto out;
+    }
+ 
++   ctx->range_ht = _mesa_pointer_hash_table_create(ctx->ralloc_ctx);
++   if (!ctx->range_ht) {
++      retval = false;
++      goto out;
++   }
++
+    util_dynarray_init(&ctx->srv_metadata_nodes, ctx->ralloc_ctx);
+    util_dynarray_init(&ctx->uav_metadata_nodes, ctx->ralloc_ctx);
+    util_dynarray_init(&ctx->cbv_metadata_nodes, ctx->ralloc_ctx);
+@@ -6642,6 +6654,10 @@ nir_to_dxil(struct nir_shader *s, const struct nir_to_dxil_options *opts,
+ 
+    /* Do a round of optimization to try to vectorize loads/stores. Otherwise the addresses used for loads
+     * might be too opaque for the pass to see that they're next to each other. */
++   if (opts->environment == DXIL_ENVIRONMENT_VULKAN) {
++      NIR_PASS(_, s, dxil_nir_speculate_ssbo_loads);
++      NIR_PASS(_, s, dxil_nir_opt_descriptor_offset);
++   }
+    optimize_nir(s, opts);
+ 
+ /* Vectorize UBO/SSBO accesses aggressively. This can help increase alignment to enable us to do better
+@@ -6687,6 +6703,14 @@ nir_to_dxil(struct nir_shader *s, const struct nir_to_dxil_options *opts,
+ 
+    optimize_nir(s, opts);
+ 
++   bool progress;
++   do {
++      progress = false;
++      NIR_PASS(progress, s, dxil_nir_split_zero_compare);
++   } while (progress);
++   NIR_PASS(_, s, nir_opt_cse);
++   NIR_PASS(_, s, nir_opt_dce);
++
+    NIR_PASS(_, s, nir_remove_dead_variables,
+               nir_var_function_temp | nir_var_mem_constant | nir_var_mem_shared, NULL);
+ 
 diff --git a/src/microsoft/vulkan/dzn_cmd_buffer.c b/src/microsoft/vulkan/dzn_cmd_buffer.c
-index fd85f88..1b88443 100644
+index fd85f88..fe1b34f 100644
 --- a/src/microsoft/vulkan/dzn_cmd_buffer.c
 +++ b/src/microsoft/vulkan/dzn_cmd_buffer.c
-@@ -718,8 +718,25 @@ dzn_BeginCommandBuffer(VkCommandBuffer commandBuffer,
+@@ -154,30 +154,29 @@ dzn_cmd_buffer_queue_image_range_state_transition(struct dzn_cmd_buffer *cmdbuf,
+                                                   uint32_t flags)
+ {
+    assert(!cmdbuf->enhanced_barriers);
+-   uint32_t first_barrier = 0, barrier_count = 0;
+    VkResult ret = VK_SUCCESS;
+ 
+    dzn_foreach_aspect(aspect, range->aspectMask) {
+       uint32_t layer_count = dzn_get_layer_count(image, range);
+       uint32_t level_count = dzn_get_level_count(image, range);
++      uint32_t first_barrier = 0, barrier_count = 0;
+       for (uint32_t layer = 0; layer < layer_count; layer++) {
+          uint32_t subres = dzn_image_range_get_subresource_index(image, range, aspect, 0, layer);
+-         if (!barrier_count) {
+-            first_barrier = subres;
+-            barrier_count = level_count;
+-            continue;
+-         } else if (first_barrier + barrier_count == subres) {
+-            barrier_count += level_count;
+-            continue;
++         if (barrier_count && first_barrier + barrier_count != subres) {
++            /* Not every level of the layers: they are not contiguous. Queue those so far, and go on
++             * from this one, which is not among them. */
++            ret = dzn_cmd_buffer_queue_transition_barriers(cmdbuf, image->res,
++                                                           first_barrier, barrier_count,
++                                                           before, after, flags);
++            if (ret != VK_SUCCESS)
++               return ret;
++
++            barrier_count = 0;
+          }
+ 
+-         ret = dzn_cmd_buffer_queue_transition_barriers(cmdbuf, image->res,
+-                                                        first_barrier, barrier_count,
+-                                                        before, after, flags);
+-         if (ret != VK_SUCCESS)
+-            return ret;
+-
+-         barrier_count = 0;
++         if (!barrier_count)
++            first_barrier = subres;
++         barrier_count += level_count;
+       }
+ 
+       if (barrier_count) {
+@@ -201,7 +200,6 @@ dzn_cmd_buffer_queue_image_range_layout_transition(struct dzn_cmd_buffer *cmdbuf
+                                                    uint32_t flags)
+ {
+    assert(!cmdbuf->enhanced_barriers);
+-   uint32_t first_barrier = 0, barrier_count = 0;
+    VkResult ret = VK_SUCCESS;
+ 
+    if (old_layout == VK_IMAGE_LAYOUT_UNDEFINED)
+@@ -218,24 +216,24 @@ dzn_cmd_buffer_queue_image_range_layout_transition(struct dzn_cmd_buffer *cmdbuf
+ 
+       uint32_t layer_count = dzn_get_layer_count(image, range);
+       uint32_t level_count = dzn_get_level_count(image, range);
++      uint32_t first_barrier = 0, barrier_count = 0;
+       for (uint32_t layer = 0; layer < layer_count; layer++) {
+          uint32_t subres = dzn_image_range_get_subresource_index(image, range, aspect, 0, layer);
+-         if (!barrier_count) {
+-            first_barrier = subres;
+-            barrier_count = level_count;
+-            continue;
+-         } else if (first_barrier + barrier_count == subres) {
+-            barrier_count += level_count;
+-            continue;
++         if (barrier_count && first_barrier + barrier_count != subres) {
++            /* Not every level of the layers: they are not contiguous. Queue those so far, and go on
++             * from this one, which is not among them. */
++            ret = dzn_cmd_buffer_queue_transition_barriers(cmdbuf, image->res,
++                                                           first_barrier, barrier_count,
++                                                           before, after, flags);
++            if (ret != VK_SUCCESS)
++               return ret;
++
++            barrier_count = 0;
+          }
+ 
+-         ret = dzn_cmd_buffer_queue_transition_barriers(cmdbuf, image->res,
+-                                                        first_barrier, barrier_count,
+-                                                        before, after, flags);
+-         if (ret != VK_SUCCESS)
+-            return ret;
+-
+-         barrier_count = 0;
++         if (!barrier_count)
++            first_barrier = subres;
++         barrier_count += level_count;
+       }
+ 
+       if (barrier_count) {
+@@ -250,6 +248,168 @@ dzn_cmd_buffer_queue_image_range_layout_transition(struct dzn_cmd_buffer *cmdbuf
+    return VK_SUCCESS;
+ }
+ 
++/* A render target or a depth buffer placed in a heap starts with whatever its memory held, compression
++ * metadata included, and D3D12 wants it cleared, discarded or copied over before anything else (#1422).
++ * The transition from UNDEFINED is where the contents are said not to matter: with the enhanced barriers
++ * it carries D3D12_TEXTURE_BARRIER_FLAG_DISCARD, and this is the same thing for the legacy ones.
++ *
++ * Returns the layout the range was left in. */
++static VkImageLayout
++dzn_cmd_buffer_discard_image_range(struct dzn_cmd_buffer *cmdbuf,
++                                   const struct dzn_image *image,
++                                   const VkImageSubresourceRange *range)
++{
++   VkImageLayout layout;
++
++   if (cmdbuf->type != D3D12_COMMAND_LIST_TYPE_DIRECT)
++      return VK_IMAGE_LAYOUT_UNDEFINED;
++   else if (image->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
++      layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
++   else if (image->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
++      layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
++   else
++      return VK_IMAGE_LAYOUT_UNDEFINED;
++
++   dzn_cmd_buffer_queue_image_range_layout_transition(cmdbuf, image, range,
++                                                      VK_IMAGE_LAYOUT_UNDEFINED, layout,
++                                                      DZN_QUEUE_TRANSITION_FLUSH);
++
++   dzn_foreach_aspect(aspect, range->aspectMask) {
++      uint32_t layer_count = dzn_get_layer_count(image, range);
++      for (uint32_t layer = 0; layer < layer_count; layer++) {
++         const D3D12_DISCARD_REGION region = {
++            .FirstSubresource = dzn_image_range_get_subresource_index(image, range, aspect, 0, layer),
++            .NumSubresources = dzn_get_level_count(image, range),
++         };
++         ID3D12GraphicsCommandList1_DiscardResource(cmdbuf->cmdlist, image->res, &region);
++      }
++   }
++
++   return layout;
++}
++
++/* With the legacy barriers VK_IMAGE_LAYOUT_GENERAL is D3D12_RESOURCE_STATE_COMMON, and so far an image in
++ * GENERAL was rendered to and copied while still in COMMON. D3D12 does not allow that, and the barriers
++ * around it cannot make up for it: a global VkMemoryBarrier becomes a UAV and an aliasing barrier, and
++ * neither says that a render target was written. A copy that follows may then read memory that the render
++ * target cache has not reached yet.
++ *
++ * On an Xbox Series X it does: a pass that blends over the whole screen, copied right after to sample it,
++ * comes out of the copy with its last blocks as they were before the pass. Super Smash Bros. for Wii U
++ * doubles the scene's brightness in such a pass, and showed the difference as a dark patch, bottom right,
++ * in the last 64KB tiles of the image. The same Dozen on a PC takes the enhanced barriers and is clean.
++ *
++ * So the images in GENERAL are put in the state each operation needs, and back in COMMON after it, as
++ * clears, blits and resolves already do. */
++static bool
++dzn_cmd_buffer_needs_general_transition(const struct dzn_cmd_buffer *cmdbuf,
++                                        const struct dzn_image *image,
++                                        VkImageLayout layout)
++{
++   return !cmdbuf->enhanced_barriers &&
++          layout == VK_IMAGE_LAYOUT_GENERAL &&
++          /* Buffers, underneath: always promoted from COMMON, and always back to it. */
++          image->vk.tiling != VK_IMAGE_TILING_LINEAR &&
++          /* Copy queues have no render target cache, and promote from COMMON too. */
++          cmdbuf->type != D3D12_COMMAND_LIST_TYPE_COPY;
++}
++
++static void
++dzn_cmd_buffer_general_copy_transition(struct dzn_cmd_buffer *cmdbuf,
++                                       const struct dzn_image *image,
++                                       const VkImageSubresourceLayers *layers,
++                                       VkImageLayout layout,
++                                       VkImageLayout copy_layout,
++                                       bool post)
++{
++   if (!dzn_cmd_buffer_needs_general_transition(cmdbuf, image, layout))
++      return;
++
++   const VkImageSubresourceRange range = {
++      .aspectMask = layers->aspectMask,
++      .baseMipLevel = layers->mipLevel,
++      .levelCount = 1,
++      .baseArrayLayer = layers->baseArrayLayer,
++      .layerCount = layers->layerCount,
++   };
++
++   dzn_cmd_buffer_queue_image_range_layout_transition(cmdbuf, image, &range,
++                                                      post ? copy_layout : layout,
++                                                      post ? layout : copy_layout,
++                                                      DZN_QUEUE_TRANSITION_FLUSH);
++}
++
++/* Attachments in GENERAL, for the length of the rendering. In between, `layout` is the one they are in. */
++static void
++dzn_cmd_buffer_general_attachment_transition(struct dzn_cmd_buffer *cmdbuf,
++                                             struct dzn_rendering_attachment *att,
++                                             VkImageAspectFlags aspects,
++                                             bool post)
++{
++   if (!att->iview)
++      return;
++
++   struct dzn_image *image = container_of(att->iview->vk.image, struct dzn_image, vk);
++   const VkImageLayout attachment_layout =
++      (aspects & VK_IMAGE_ASPECT_COLOR_BIT) ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL :
++                                              VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
++   VkImageSubresourceRange range = {
++      .aspectMask = aspects & image->vk.aspects,
++      .baseMipLevel = att->iview->vk.base_mip_level,
++      .levelCount = att->iview->vk.level_count,
++      .baseArrayLayer = att->iview->vk.base_array_layer,
++      .layerCount = att->iview->vk.layer_count,
++   };
++   if (image->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
++      range.baseArrayLayer = 0;
++      range.layerCount = 1;
++   }
++
++   if (!post) {
++      att->was_general = dzn_cmd_buffer_needs_general_transition(cmdbuf, image, att->layout);
++      if (!att->was_general)
++         return;
++
++      att->layout = attachment_layout;
++      /* Resuming: the command buffer that suspended the rendering left it there. */
++      if (cmdbuf->state.render.flags & VK_RENDERING_RESUMING_BIT)
++         return;
++   } else {
++      if (!att->was_general)
++         return;
++
++      att->was_general = false;
++      att->layout = VK_IMAGE_LAYOUT_GENERAL;
++      if (cmdbuf->state.render.flags & VK_RENDERING_SUSPENDING_BIT)
++         return;
++   }
++
++   dzn_cmd_buffer_queue_image_range_layout_transition(cmdbuf, image, &range,
++                                                      post ? attachment_layout : VK_IMAGE_LAYOUT_GENERAL,
++                                                      post ? VK_IMAGE_LAYOUT_GENERAL : attachment_layout,
++                                                      DZN_QUEUE_TRANSITION_FLUSH);
++}
++
++static void
++dzn_cmd_buffer_general_attachments_transition(struct dzn_cmd_buffer *cmdbuf, bool post)
++{
++   struct dzn_rendering_attachment *depth = &cmdbuf->state.render.attachments.depth;
++   struct dzn_rendering_attachment *stencil = &cmdbuf->state.render.attachments.stencil;
++
++   for (uint32_t i = 0; i < cmdbuf->state.render.attachments.color_count; i++) {
++      dzn_cmd_buffer_general_attachment_transition(cmdbuf, &cmdbuf->state.render.attachments.colors[i],
++                                                   VK_IMAGE_ASPECT_COLOR_BIT, post);
++   }
++
++   /* The view has both planes, also when only one is an attachment. */
++   dzn_cmd_buffer_general_attachment_transition(cmdbuf, depth,
++                                                VK_IMAGE_ASPECT_DEPTH_BIT |
++                                                (stencil->iview ? 0 : VK_IMAGE_ASPECT_STENCIL_BIT), post);
++   dzn_cmd_buffer_general_attachment_transition(cmdbuf, stencil,
++                                                VK_IMAGE_ASPECT_STENCIL_BIT |
++                                                (depth->iview ? 0 : VK_IMAGE_ASPECT_DEPTH_BIT), post);
++}
++
+ static void
+ dzn_cmd_buffer_global_barrier(struct dzn_cmd_buffer *cmdbuf,
+                               D3D12_BARRIER_SYNC sync_before,
+@@ -718,8 +878,25 @@ dzn_BeginCommandBuffer(VkCommandBuffer commandBuffer,
  {
     VK_FROM_HANDLE(dzn_cmd_buffer, cmdbuf, commandBuffer);
     vk_command_buffer_begin(&cmdbuf->vk, info);
 -   if (cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY)
 +   if (cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
        ID3D12GraphicsCommandList1_Reset(cmdbuf->cmdlist, cmdbuf->cmdalloc, NULL);
-+      /* ⚠ Reset() con un estado inicial nulo deja el command list SIN pipeline, sin root
-+       * signature y sin descriptor heaps, pero el estado que dzn lleva aparte sobrevivia a la
-+       * grabacion anterior de este mismo command buffer. Como update_pipeline solo llama a
-+       * SetPipelineState cuando el PSO cambia respecto al que cree atado, un command buffer
-+       * reutilizado que vuelve a grabar el mismo dibujo se queda sin ponerlo: D3D12 avisa con
-+       * «No pipeline state has been set in this command list. The runtime will use a default
-+       * no-op pipeline state» y el dibujo no pinta nada, sin error y sin que nadie se entere.
++      /* Reset() with a null initial state leaves the command list WITHOUT a pipeline, a root
++       * signature or descriptor heaps, but the state dzn keeps on the side outlived the previous
++       * recording of this same command buffer. As update_pipeline only calls SetPipelineState when
++       * the PSO differs from the one it believes bound, a reused command buffer that records the
++       * same draw again never sets it: D3D12 warns with "No pipeline state has been set in this
++       * command list. The runtime will use a default no-op pipeline state" and the draw paints
++       * nothing, with no error and nobody the wiser.
 +       *
-+       * Se ve donde cada dibujo va en su propia tanda, que es lo que hace falta en una Xbox
-+       * (TTT2_SUBMIT_EVERY=1): los command buffers rotan, cada uno vuelve a grabar el mismo
-+       * dibujo del fotograma siguiente con el mismo PSO, y ese dibujo deja de pintar siempre.
-+       * En Vulkan un command buffer que empieza a grabarse no hereda ningun estado, asi que lo
-+       * correcto es partir de cero, igual que hace dzn_cmd_buffer_reset(). */
++       * It shows where every draw goes in a submission of its own: the command buffers rotate, each
++       * of them records the same draw of the next frame with the same PSO, and that draw stops
++       * painting for good.
++       * In Vulkan a command buffer that starts recording inherits no state, so the right thing is to
++       * start from zero, just as dzn_cmd_buffer_reset() does. */
 +      memset(&cmdbuf->state, 0, sizeof(cmdbuf->state));
 +      cmdbuf->state.multiview.num_views = 1;
 +      cmdbuf->state.multiview.view_mask = 1;
@@ -100,18 +608,18 @@ index fd85f88..1b88443 100644
     return vk_command_buffer_get_record_result(&cmdbuf->vk);
  }
  
-@@ -1069,6 +1086,88 @@ dzn_cmd_buffer_gather_queries(struct dzn_cmd_buffer *cmdbuf)
+@@ -1069,6 +1246,88 @@ dzn_cmd_buffer_gather_queries(struct dzn_cmd_buffer *cmdbuf)
     return VK_SUCCESS;
  }
  
-+/* Close() no dice que comando rechazo. El InfoQueue del dispositivo si, siempre que la capa
-+ * de depuracion este encendida (DZN_DEBUG=d3d12).
++/* Close() does not say which command it turned down. The device's InfoQueue does, as long as the
++ * debug layer is on (DZN_DEBUG=d3d12).
 + *
-+ * ⚠ Con DZN_DUMP_MESSAGES=1 esto se vuelca en CADA cierre de command list, no solo cuando
-+ * Close() falla: un dibujo puede ser aceptado y aun asi no pintar, y entonces lo unico que lo
-+ * explica son los avisos de la capa de depuracion, que hasta ahora se tiraban sin leerlos.
-+ * Pensado para usarse con un dibujo por tanda (TTT2_SUBMIT_EVERY=1 en el juego): asi cada
-+ * aviso queda al lado del dibujo que lo provoco. */
++ * With DZN_DUMP_MESSAGES=1 this is dumped on EVERY command list that is closed, not only when Close()
++ * fails: a draw can be accepted and still paint nothing, and then the only thing that explains it is
++ * the debug layer's warnings, which until now were thrown away unread.
++ * Meant to be used with one draw per submission, so that every warning lands beside the draw that
++ * caused it. */
 +static bool
 +dzn_volcar_siempre(void)
 +{
@@ -123,10 +631,10 @@ index fd85f88..1b88443 100644
 +   return si != 0;
 +}
 +
-+/* ⚠ DZN_TRACE_DRAWS=N: las primeras N lineas con lo que D3D12 recibe de verdad —que destinos
-+ * se atan y con que tamaño, cuantos vertices lleva cada dibujo—, para cazar un dibujo que
-+ * Vulkan acepta y que aun asi no pinta. El tope evita enterrar el registro: un fotograma del
-+ * juego son cuatrocientos dibujos. */
++/* DZN_TRACE_DRAWS=N: the first N lines with what D3D12 really gets (which targets are bound and how
++ * big they are, how many vertices each draw has), to hunt down a draw that Vulkan accepts and that
++ * still paints nothing. The cap keeps the log from being buried: one frame of a game is hundreds of
++ * draws. */
 +static unsigned
 +dzn_tope_traza(void)
 +{
@@ -161,7 +669,7 @@ index fd85f88..1b88443 100644
 +   ID3D12InfoQueue *iq = NULL;
 +   if (FAILED(ID3D12Device4_QueryInterface(device->dev, &IID_ID3D12InfoQueue, (void **)&iq))) {
 +      if (fallo) {
-+         fprintf(stderr, "dzn: sin InfoQueue; arranca con DZN_DEBUG=d3d12 para saber el motivo\n");
++         fprintf(stderr, "dzn: no InfoQueue; start with DZN_DEBUG=d3d12 to know the reason\n");
 +         fflush(stderr);
 +      }
 +      return;
@@ -169,7 +677,7 @@ index fd85f88..1b88443 100644
 +
 +   const UINT64 n = ID3D12InfoQueue_GetNumStoredMessages(iq);
 +   if (n == 0 && fallo)
-+      fprintf(stderr, "dzn: el InfoQueue esta vacio: la capa de depuracion esta apagada\n");
++      fprintf(stderr, "dzn: the InfoQueue is empty: the debug layer is off\n");
 +   for (UINT64 i = 0; i < n; i++) {
 +      SIZE_T len = 0;
 +      if (FAILED(ID3D12InfoQueue_GetMessage(iq, i, NULL, &len)))
@@ -189,7 +697,7 @@ index fd85f88..1b88443 100644
  VKAPI_ATTR VkResult VKAPI_CALL
  dzn_EndCommandBuffer(VkCommandBuffer commandBuffer)
  {
-@@ -1078,8 +1177,12 @@ dzn_EndCommandBuffer(VkCommandBuffer commandBuffer)
+@@ -1078,8 +1337,12 @@ dzn_EndCommandBuffer(VkCommandBuffer commandBuffer)
        dzn_cmd_buffer_gather_events(cmdbuf);
        dzn_cmd_buffer_gather_queries(cmdbuf);
        HRESULT hres = ID3D12GraphicsCommandList1_Close(cmdbuf->cmdlist);
@@ -203,13 +711,25 @@ index fd85f88..1b88443 100644
     }
  
     return vk_command_buffer_end(&cmdbuf->vk);
-@@ -3185,12 +3288,16 @@ dzn_cmd_buffer_update_pipeline(struct dzn_cmd_buffer *cmdbuf, uint32_t bindpoint
+@@ -1156,6 +1419,11 @@ dzn_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
+           new_layout == VK_IMAGE_LAYOUT_GENERAL &&
+           (ibarrier->dstAccessMask & VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT))
+          new_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
++      if (old_layout == VK_IMAGE_LAYOUT_UNDEFINED)
++         old_layout = dzn_cmd_buffer_discard_image_range(cmdbuf, image, range);
++      /* Nothing to transition, and an attachment in GENERAL is not in COMMON while rendering. */
++      if (old_layout == new_layout)
++         continue;
+       dzn_cmd_buffer_queue_image_range_layout_transition(cmdbuf, image, range,
+                                                          old_layout,
+                                                          new_layout,
+@@ -3185,12 +3453,16 @@ dzn_cmd_buffer_update_pipeline(struct dzn_cmd_buffer *cmdbuf, uint32_t bindpoint
  {
     const struct dzn_pipeline *pipeline = cmdbuf->state.bindpoint[bindpoint].pipeline;
  
 -   if (!pipeline)
 +   if (!pipeline) {
-+      DZN_TRAZA("dzn: update_pipeline(bindpoint %u): SIN pipeline atado en este command buffer\n",
++      DZN_TRAZA("dzn: update_pipeline(bindpoint %u): NO pipeline bound in this command buffer\n",
 +                bindpoint);
        return;
 +   }
@@ -217,13 +737,13 @@ index fd85f88..1b88443 100644
     struct dzn_device *device = container_of(cmdbuf->vk.base.device, struct dzn_device, vk);
 -   ID3D12PipelineState *old_pipeline_state =
 -      cmdbuf->state.pipeline ? cmdbuf->state.pipeline->state : NULL;
-+   /* ⚠ Lo que se compara es el PSO realmente atado, no `cmdbuf->state.pipeline->state`: con
-+    * variantes ese campo es NULL y la comparacion daba siempre «no ha cambiado». */
++   /* What is compared is the PSO really bound, not `cmdbuf->state.pipeline->state`: with variants that
++    * field is NULL and the comparison always came out as "it has not changed". */
 +   ID3D12PipelineState *old_pipeline_state = cmdbuf->state.pipeline_state;
  
     uint32_t view_instance_mask = 0;
     if (cmdbuf->state.bindpoint[bindpoint].dirty & DZN_CMD_BINDPOINT_DIRTY_PIPELINE) {
-@@ -3226,7 +3333,6 @@ dzn_cmd_buffer_update_pipeline(struct dzn_cmd_buffer *cmdbuf, uint32_t bindpoint
+@@ -3226,7 +3498,6 @@ dzn_cmd_buffer_update_pipeline(struct dzn_cmd_buffer *cmdbuf, uint32_t bindpoint
           struct dzn_graphics_pipeline *gfx =
              (struct dzn_graphics_pipeline *)pipeline;
           ID3D12GraphicsCommandList1_IASetPrimitiveTopology(cmdbuf->cmdlist, gfx->ia.topology);
@@ -231,7 +751,7 @@ index fd85f88..1b88443 100644
           if (gfx->multiview.native_view_instancing)
              view_instance_mask = gfx->multiview.view_mask;
           else
-@@ -3237,16 +3343,51 @@ dzn_cmd_buffer_update_pipeline(struct dzn_cmd_buffer *cmdbuf, uint32_t bindpoint
+@@ -3237,16 +3508,51 @@ dzn_cmd_buffer_update_pipeline(struct dzn_cmd_buffer *cmdbuf, uint32_t bindpoint
        }
     }
  
@@ -239,32 +759,32 @@ index fd85f88..1b88443 100644
 -
 -   if (old_pipeline_state != new_pipeline_state) {
 -      ID3D12GraphicsCommandList1_SetPipelineState(cmdbuf->cmdlist, pipeline->state);
-+   /* ⚠⚠ El PSO de un pipeline grafico sale de dzn_graphics_pipeline_get_state(), que resuelve
-+    * —y crea si hace falta— la variante que toca para el estado actual. Aqui se llamaba sin
-+    * recoger lo que devuelve y luego se usaba `pipeline->state`, que **vale NULL en cuanto el
-+    * pipeline tiene variantes**. Con NULL a los dos lados de la comparacion, SetPipelineState
-+    * no se llegaba a llamar nunca y el command list se quedaba sin pipeline: D3D12 avisa con
-+    * «No pipeline state has been set in this command list. The runtime will use a default
-+    * no-op pipeline state» y el dibujo no pinta nada, sin error ni mas sintoma.
++   /* A graphics pipeline's PSO comes out of dzn_graphics_pipeline_get_state(), which resolves, and
++    * creates if need be, the variant that suits the current state. Here it used to be called without
++    * keeping what it returns, and `pipeline->state` was used afterwards, which IS NULL AS SOON AS THE
++    * PIPELINE HAS VARIANTS. With NULL on both sides of the comparison SetPipelineState was never called
++    * at all and the command list was left without a pipeline: D3D12 warns with "No pipeline state has
++    * been set in this command list. The runtime will use a default no-op pipeline state" and the draw
++    * paints nothing, with no error and no other symptom.
 +    *
-+    * Hay variantes justo donde el hardware no tiene el estado dinamico del caso —depth bias
-+    * sin options16.DynamicDepthBiasSupported, el estado de stencil, el corte de tira de
-+    * indices—, que es lo que pasa en una Xbox Series X y no en una GPU de escritorio: de ahi
-+    * que el mismo juego, con el mismo Dozen, dibuje en el PC y no en la consola. */
++    * There are variants precisely where the hardware lacks the dynamic state in question (depth bias
++    * without options16.DynamicDepthBiasSupported, the stencil state, the index buffer strip cut),
++    * which is what happens on an Xbox Series X and not on a desktop GPU: hence the same program, with
++    * the same Dozen, drawing on a PC and not on the console. */
 +   ID3D12PipelineState *new_pipeline_state =
 +      bindpoint == VK_PIPELINE_BIND_POINT_GRAPHICS ?
 +      dzn_graphics_pipeline_get_state((struct dzn_graphics_pipeline *)pipeline,
 +                                      &cmdbuf->state.pipeline_variant) :
 +      pipeline->state;
 +
-+   DZN_TRAZA("dzn: update_pipeline(bindpoint %u): dirty 0x%x, pso viejo %p, pso nuevo %p, "
-+             "variantes %s -> %s\n",
++   DZN_TRAZA("dzn: update_pipeline(bindpoint %u): dirty 0x%x, old pso %p, new pso %p, "
++             "variants %s -> %s\n",
 +             bindpoint, cmdbuf->state.bindpoint[bindpoint].dirty, (void *)old_pipeline_state,
 +             (void *)new_pipeline_state,
 +             bindpoint == VK_PIPELINE_BIND_POINT_GRAPHICS &&
-+                   ((const struct dzn_graphics_pipeline *)pipeline)->variants ? "si" : "no",
-+             new_pipeline_state == NULL ? "NO SE ATA (pso nulo)"
-+             : old_pipeline_state == new_pipeline_state ? "no se ata (ya estaba)"
++                   ((const struct dzn_graphics_pipeline *)pipeline)->variants ? "yes" : "no",
++             new_pipeline_state == NULL ? "NOT BOUND (null pso)"
++             : old_pipeline_state == new_pipeline_state ? "not bound (it already was)"
 +                                                        : "SetPipelineState");
 +
 +   if (new_pipeline_state && old_pipeline_state != new_pipeline_state) {
@@ -289,7 +809,7 @@ index fd85f88..1b88443 100644
        ID3D12GraphicsCommandList1_SetViewInstanceMask(cmdbuf->cmdlist, view_instance_mask);
  }
  
-@@ -3460,7 +3601,11 @@ dzn_cmd_buffer_update_viewports(struct dzn_cmd_buffer *cmdbuf)
+@@ -3460,7 +3766,11 @@ dzn_cmd_buffer_update_viewports(struct dzn_cmd_buffer *cmdbuf)
     const struct dzn_graphics_pipeline *pipeline =
        (const struct dzn_graphics_pipeline *)cmdbuf->state.pipeline;
  
@@ -302,7 +822,7 @@ index fd85f88..1b88443 100644
         !pipeline->vp.count)
        return;
  
-@@ -3473,7 +3618,7 @@ dzn_cmd_buffer_update_scissors(struct dzn_cmd_buffer *cmdbuf)
+@@ -3473,7 +3783,7 @@ dzn_cmd_buffer_update_scissors(struct dzn_cmd_buffer *cmdbuf)
     const struct dzn_graphics_pipeline *pipeline =
        (const struct dzn_graphics_pipeline *)cmdbuf->state.pipeline;
  
@@ -311,7 +831,7 @@ index fd85f88..1b88443 100644
        return;
  
     if (!pipeline->scissor.count) {
-@@ -3719,6 +3864,15 @@ dzn_cmd_buffer_triangle_fan_rewrite_index(struct dzn_cmd_buffer *cmdbuf,
+@@ -3719,6 +4029,15 @@ dzn_cmd_buffer_triangle_fan_rewrite_index(struct dzn_cmd_buffer *cmdbuf,
        cmdbuf->state.bindpoint[VK_PIPELINE_BIND_POINT_COMPUTE].dirty |=
           DZN_CMD_BINDPOINT_DIRTY_PIPELINE;
     }
@@ -327,7 +847,7 @@ index fd85f88..1b88443 100644
  
     cmdbuf->state.ib.view.SizeInBytes = *index_count * 4;
     cmdbuf->state.ib.view.BufferLocation = ID3D12Resource_GetGPUVirtualAddress(new_index_buf);
-@@ -4005,6 +4159,15 @@ dzn_cmd_buffer_patch_indirect_draw(struct dzn_cmd_buffer *cmdbuf,
+@@ -4005,6 +4324,15 @@ dzn_cmd_buffer_patch_indirect_draw(struct dzn_cmd_buffer *cmdbuf,
        cmdbuf->state.bindpoint[VK_PIPELINE_BIND_POINT_COMPUTE].dirty |=
           DZN_CMD_BINDPOINT_DIRTY_PIPELINE;
     }
@@ -343,7 +863,193 @@ index fd85f88..1b88443 100644
  
     *inout_draw_buf = exec_buf;
     *inout_draw_buf_offset = exec_buf_draw_offset;
-@@ -5002,6 +5165,21 @@ dzn_CmdBeginRendering(VkCommandBuffer commandBuffer,
+@@ -4112,6 +4440,53 @@ dzn_cmd_buffer_prepare_dispatch(struct dzn_cmd_buffer *cmdbuf)
+    cmdbuf->state.bindpoint[VK_PIPELINE_BIND_POINT_COMPUTE].dirty &= DZN_CMD_BINDPOINT_DIRTY_HEAPS;
+ }
+ 
++/* With the legacy barriers, a buffer is implicitly promoted to the state that a copy needs and stays in it
++ * for the rest of the command list: the decay back to COMMON only happens at ExecuteCommandLists. If what
++ * a copy wrote is then the SOURCE of another copy in that command list (depth going to a colour image
++ * through a buffer, say), it is in the wrong state, and nothing makes the second copy wait for the first:
++ * dzn_CmdPipelineBarrier2() has no state to transition buffers from, and only emits UAV and aliasing
++ * barriers for them.
++ *
++ *   CopyTextureRegion: Resource state (D3D12_RESOURCE_STATE_COPY_DEST) (assumed at first use)
++ *   ... is invalid for use as a source resource. Missing State: COPY_SOURCE     (warning #538)
++ *
++ * Putting the buffer back in COMMON after the copy lets the next implicit promotion do the right thing,
++ * whatever the next use turns out to be. */
++static void
++dzn_cmd_buffer_buffer_back_to_common(struct dzn_cmd_buffer *cmdbuf,
++                                     const struct dzn_buffer *buf,
++                                     D3D12_RESOURCE_STATES copy_state)
++{
++   if (cmdbuf->enhanced_barriers || !buf->res)
++      return;
++
++   /* Reads add up: the source of a copy can also be in the states of whatever else read it in this command
++    * list, and there is no telling which. Unless copies are all that the buffer was created for. */
++   if (copy_state == D3D12_RESOURCE_STATE_COPY_SOURCE &&
++       (buf->usage & ~(VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT)))
++      return;
++
++   /* On an upload or a readback heap a buffer is in GENERIC_READ or in COPY_DEST for good. The heaps of
++    * VkDeviceMemory are custom ones, without that restriction, but an imported one could be of either. */
++   D3D12_HEAP_PROPERTIES props = { 0 };
++   D3D12_HEAP_FLAGS flags = D3D12_HEAP_FLAG_NONE;
++   if (FAILED(ID3D12Resource_GetHeapProperties(buf->res, &props, &flags)) ||
++       props.Type == D3D12_HEAP_TYPE_UPLOAD || props.Type == D3D12_HEAP_TYPE_READBACK)
++      return;
++
++   D3D12_RESOURCE_BARRIER barrier = {
++      .Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
++      .Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE,
++      .Transition = {
++         .pResource = buf->res,
++         .Subresource = 0,
++         .StateBefore = copy_state,
++         .StateAfter = D3D12_RESOURCE_STATE_COMMON,
++      },
++   };
++   ID3D12GraphicsCommandList1_ResourceBarrier(cmdbuf->cmdlist, 1, &barrier);
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ dzn_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
+                    const VkCopyBufferInfo2 *info)
+@@ -4127,6 +4502,12 @@ dzn_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
+                                         src_buffer->res, region->srcOffset,
+                                         region->size);
+    }
++
++   /* (Within one buffer there is no telling which state it was left in.) */
++   if (info->regionCount && src_buffer != dst_buffer) {
++      dzn_cmd_buffer_buffer_back_to_common(cmdbuf, src_buffer, D3D12_RESOURCE_STATE_COPY_SOURCE);
++      dzn_cmd_buffer_buffer_back_to_common(cmdbuf, dst_buffer, D3D12_RESOURCE_STATE_COPY_DEST);
++   }
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+@@ -4134,6 +4515,14 @@ dzn_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
+                           const VkCopyBufferToImageInfo2 *info)
+ {
+    VK_FROM_HANDLE(dzn_cmd_buffer, cmdbuf, commandBuffer);
++   VK_FROM_HANDLE(dzn_buffer, src_buffer, info->srcBuffer);
++   VK_FROM_HANDLE(dzn_image, dst_image, info->dstImage);
++
++   for (int i = 0; i < info->regionCount; i++) {
++      dzn_cmd_buffer_general_copy_transition(cmdbuf, dst_image, &info->pRegions[i].imageSubresource,
++                                             info->dstImageLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++                                             false);
++   }
+ 
+    for (int i = 0; i < info->regionCount; i++) {
+       const VkBufferImageCopy2 *region = info->pRegions + i;
+@@ -4143,6 +4532,15 @@ dzn_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
+             dzn_cmd_buffer_copy_buf2img_region(cmdbuf, info, i, aspect, l);
+       }
+    }
++
++   for (int i = 0; i < info->regionCount; i++) {
++      dzn_cmd_buffer_general_copy_transition(cmdbuf, dst_image, &info->pRegions[i].imageSubresource,
++                                             info->dstImageLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++                                             true);
++   }
++
++   if (info->regionCount)
++      dzn_cmd_buffer_buffer_back_to_common(cmdbuf, src_buffer, D3D12_RESOURCE_STATE_COPY_SOURCE);
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+@@ -4150,6 +4548,14 @@ dzn_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
+                           const VkCopyImageToBufferInfo2 *info)
+ {
+    VK_FROM_HANDLE(dzn_cmd_buffer, cmdbuf, commandBuffer);
++   VK_FROM_HANDLE(dzn_buffer, dst_buffer, info->dstBuffer);
++   VK_FROM_HANDLE(dzn_image, src_image, info->srcImage);
++
++   for (int i = 0; i < info->regionCount; i++) {
++      dzn_cmd_buffer_general_copy_transition(cmdbuf, src_image, &info->pRegions[i].imageSubresource,
++                                             info->srcImageLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                                             false);
++   }
+ 
+    for (int i = 0; i < info->regionCount; i++) {
+       const VkBufferImageCopy2 *region = info->pRegions + i;
+@@ -4159,6 +4565,15 @@ dzn_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
+             dzn_cmd_buffer_copy_img2buf_region(cmdbuf, info, i, aspect, l);
+       }
+    }
++
++   for (int i = 0; i < info->regionCount; i++) {
++      dzn_cmd_buffer_general_copy_transition(cmdbuf, src_image, &info->pRegions[i].imageSubresource,
++                                             info->srcImageLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                                             true);
++   }
++
++   if (info->regionCount)
++      dzn_cmd_buffer_buffer_back_to_common(cmdbuf, dst_buffer, D3D12_RESOURCE_STATE_COPY_DEST);
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+@@ -4308,6 +4723,17 @@ dzn_CmdCopyImage2(VkCommandBuffer commandBuffer,
+       tmp_loc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    }
+ 
++   /* (Within one image, source and destination can be the same subresource, which cannot be in both
++    * states: those copies stay as they were.) */
++   for (int i = 0; src != dst && i < info->regionCount; i++) {
++      dzn_cmd_buffer_general_copy_transition(cmdbuf, src, &info->pRegions[i].srcSubresource,
++                                             info->srcImageLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                                             false);
++      dzn_cmd_buffer_general_copy_transition(cmdbuf, dst, &info->pRegions[i].dstSubresource,
++                                             info->dstImageLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++                                             false);
++   }
++
+    for (int i = 0; i < info->regionCount; i++) {
+       const VkImageCopy2 *region = &info->pRegions[i];
+ 
+@@ -4316,6 +4742,15 @@ dzn_CmdCopyImage2(VkCommandBuffer commandBuffer,
+             dzn_cmd_buffer_copy_img_chunk(cmdbuf, info, &tmp_desc, &tmp_loc, i, aspect, l);
+       }
+    }
++
++   for (int i = 0; src != dst && i < info->regionCount; i++) {
++      dzn_cmd_buffer_general_copy_transition(cmdbuf, src, &info->pRegions[i].srcSubresource,
++                                             info->srcImageLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                                             true);
++      dzn_cmd_buffer_general_copy_transition(cmdbuf, dst, &info->pRegions[i].dstSubresource,
++                                             info->dstImageLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++                                             true);
++   }
+ }
+ 
+ static VkResult
+@@ -4533,6 +4968,7 @@ dzn_CmdFillBuffer(VkCommandBuffer commandBuffer,
+    ID3D12Resource_Unmap(src_res, 0, NULL);
+ 
+    ID3D12GraphicsCommandList1_CopyBufferRegion(cmdbuf->cmdlist, buf->res, dstOffset, src_res, src_offset, size);
++   dzn_cmd_buffer_buffer_back_to_common(cmdbuf, buf, D3D12_RESOURCE_STATE_COPY_DEST);
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+@@ -4573,6 +5009,7 @@ dzn_CmdUpdateBuffer(VkCommandBuffer commandBuffer,
+    ID3D12Resource_Unmap(src_res, 0, NULL);
+ 
+    ID3D12GraphicsCommandList1_CopyBufferRegion(cmdbuf->cmdlist, buf->res, dstOffset, src_res, src_offset, size);
++   dzn_cmd_buffer_buffer_back_to_common(cmdbuf, buf, D3D12_RESOURCE_STATE_COPY_DEST);
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+@@ -4997,11 +5434,28 @@ dzn_CmdBeginRendering(VkCommandBuffer commandBuffer,
+       }
+    }
+ 
++   dzn_cmd_buffer_general_attachments_transition(cmdbuf, false);
++
+    ID3D12GraphicsCommandList1_OMSetRenderTargets(cmdbuf->cmdlist,
+                                                  pRenderingInfo->colorAttachmentCount,
                                                   pRenderingInfo->colorAttachmentCount ? rt_handles : NULL,
                                                   false, zs_handle.ptr ? &zs_handle : NULL);
  
@@ -354,22 +1060,65 @@ index fd85f88..1b88443 100644
 +         aw = iv0->vk.image->extent.width;
 +         ah = iv0->vk.image->extent.height;
 +      }
-+      DZN_TRAZA("dzn: pase: area %ux%u en %d,%d; %u color (rtv0 %p, imagen %ux%u), dsv %s\n",
++      DZN_TRAZA("dzn: pass: area %ux%u at %d,%d; %u color (rtv0 %p, image %ux%u), dsv %s\n",
 +                pRenderingInfo->renderArea.extent.width, pRenderingInfo->renderArea.extent.height,
 +                pRenderingInfo->renderArea.offset.x, pRenderingInfo->renderArea.offset.y,
 +                pRenderingInfo->colorAttachmentCount,
 +                pRenderingInfo->colorAttachmentCount ? (void *)(uintptr_t)rt_handles[0].ptr : NULL, aw, ah,
-+                zs_handle.ptr ? "si" : "no");
++                zs_handle.ptr ? "yes" : "no");
 +   }
 +
     for (uint32_t a = 0; a < pRenderingInfo->colorAttachmentCount; a++) {
        const VkRenderingAttachmentInfo *att = &pRenderingInfo->pColorAttachments[a];
        VK_FROM_HANDLE(dzn_image_view, iview, att->imageView);
-@@ -5317,6 +5495,8 @@ dzn_CmdDraw(VkCommandBuffer commandBuffer,
+@@ -5010,13 +5464,15 @@ dzn_CmdBeginRendering(VkCommandBuffer commandBuffer,
+           !(pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT)) {
+          if (pRenderingInfo->viewMask != 0) {
+             u_foreach_bit(layer, pRenderingInfo->viewMask) {
+-               dzn_cmd_buffer_clear_attachment(cmdbuf, iview, att->imageLayout,
++               dzn_cmd_buffer_clear_attachment(cmdbuf, iview,
++                                               cmdbuf->state.render.attachments.colors[a].layout,
+                                                &att->clearValue,
+                                                VK_IMAGE_ASPECT_COLOR_BIT, layer,
+                                                1, 1, &cmdbuf->state.render.area);
+             }
+          } else {
+-            dzn_cmd_buffer_clear_attachment(cmdbuf, iview, att->imageLayout,
++            dzn_cmd_buffer_clear_attachment(cmdbuf, iview,
++                                            cmdbuf->state.render.attachments.colors[a].layout,
+                                             &att->clearValue,
+                                             VK_IMAGE_ASPECT_COLOR_BIT, 0,
+                                             pRenderingInfo->layerCount, 1,
+@@ -5042,13 +5498,13 @@ dzn_CmdBeginRendering(VkCommandBuffer commandBuffer,
+       if (z_iview && z_att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+          aspects |= VK_IMAGE_ASPECT_DEPTH_BIT;
+          clear_val.depthStencil.depth = z_att->clearValue.depthStencil.depth;
+-         layout = z_att->imageLayout;
++         layout = cmdbuf->state.render.attachments.depth.layout;
+       }
+ 
+       if (s_iview && s_att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+          aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
+          clear_val.depthStencil.stencil = s_att->clearValue.depthStencil.stencil;
+-         layout = s_att->imageLayout;
++         layout = cmdbuf->state.render.attachments.stencil.layout;
+       }
+ 
+       if (aspects != 0) {
+@@ -5076,6 +5532,8 @@ dzn_CmdEndRendering(VkCommandBuffer commandBuffer)
+ {
+    VK_FROM_HANDLE(dzn_cmd_buffer, cmdbuf, commandBuffer);
+ 
++   dzn_cmd_buffer_general_attachments_transition(cmdbuf, true);
++
+    if (!(cmdbuf->state.render.flags & VK_RENDERING_SUSPENDING_BIT)) {
+       for (uint32_t i = 0; i < cmdbuf->state.render.attachments.color_count; i++) {
+          dzn_cmd_buffer_resolve_rendering_attachment(cmdbuf,
+@@ -5317,6 +5775,8 @@ dzn_CmdDraw(VkCommandBuffer commandBuffer,
           cmdbuf->state.bindpoint[VK_PIPELINE_BIND_POINT_GRAPHICS].dirty |=
              DZN_CMD_BINDPOINT_DIRTY_SYSVALS;
           dzn_cmd_buffer_prepare_draw(cmdbuf, false);
-+         DZN_TRAZA("dzn: draw %u vertices, %u instancias, primera %u; pso %p, mascara de vista 0x%x\n",
++         DZN_TRAZA("dzn: draw %u vertices, %u instances, first %u; pso %p, view mask 0x%x\n",
 +                   vertexCount, instanceCount, firstVertex, (void *)pipeline, view_mask);
           ID3D12GraphicsCommandList1_DrawInstanced(cmdbuf->cmdlist, vertexCount, instanceCount,
                                            firstVertex, firstInstance);
@@ -471,22 +1220,23 @@ index 4a4dde5..7503f16 100644
     struct dzn_physical_device *pdev = container_of(device->vk.physical, struct dzn_physical_device, vk);
     D3D12_HEAP_DESC heap_desc = dzn_ID3D12Heap_GetDesc(heap);
 diff --git a/src/microsoft/vulkan/dzn_dxgi.c b/src/microsoft/vulkan/dzn_dxgi.c
-index 7dbcfa6..7335b9f 100644
+index 7dbcfa6..6f59087 100644
 --- a/src/microsoft/vulkan/dzn_dxgi.c
 +++ b/src/microsoft/vulkan/dzn_dxgi.c
-@@ -64,6 +64,40 @@ dzn_enumerate_physical_devices_dxgi(struct vk_instance *instance)
+@@ -64,6 +64,45 @@ dzn_enumerate_physical_devices_dxgi(struct vk_instance *instance)
     return result;
  }
  
-+/* UWP: LoadLibraryA no vale dentro del contenedor. Se prueba primero el paquete y
-+ * luego el sistema, que es de donde viene DXGI. */
++/* UWP: LoadLibraryA is no good inside the container. The package is tried first and then the
++ * system, which is where DXGI comes from. */
 +#include <stdio.h>
 +
++#if defined(MESA_WSI_UWP) && MESA_WSI_UWP
 +static HMODULE uwp_cargar(const char *nombre)
 +{
-+   /* El paquete puede traer el archivo con otra caja que la que pide quien lo busca
-+    * («dxil.dll» contra «DXIL.dll»), y LoadPackagedLibrary no perdona eso. Se prueban las
-+    * tres grafias, y despues el sistema, que es de donde viene DXGI. */
++   /* The package may carry the file with a different case from the one asked for ("dxil.dll" against
++    * "DXIL.dll"), and LoadPackagedLibrary does not forgive that. The three spellings are tried, and
++    * then the system, which is where DXGI comes from. */
 +   char copia[260];
 +   wchar_t ancho[260];
 +   HMODULE m = NULL;
@@ -505,17 +1255,21 @@ index 7dbcfa6..7335b9f 100644
 +      if (m == NULL)
 +         m = LoadLibraryExW(ancho, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
 +      if (m != NULL)
-+         fprintf(stderr, "dzn: %s cargada como %s\n", nombre, copia);
++         fprintf(stderr, "dzn: %s loaded as %s\n", nombre, copia);
 +   }
 +   if (m == NULL)
-+      fprintf(stderr, "dzn: NO pude cargar %s (ni en el paquete ni en el sistema)\n", nombre);
++      fprintf(stderr, "dzn: could NOT load %s (neither from the package nor from the system)\n", nombre);
 +   return m;
 +}
++#else
++/* On a desktop, as always. */
++#define uwp_cargar(name) LoadLibraryA(name)
++#endif
 +
  IDXGIFactory4 *
  dxgi_get_factory(bool debug)
  {
-@@ -72,7 +106,7 @@ dxgi_get_factory(bool debug)
+@@ -72,7 +111,7 @@ dxgi_get_factory(bool debug)
        { 0xbf, 0x0c, 0x21, 0xca, 0x39, 0xe5, 0x16, 0x8a }
     };
  
@@ -525,18 +1279,18 @@ index 7dbcfa6..7335b9f 100644
        mesa_loge("failed to load DXGI.DLL\n");
        return NULL;
 diff --git a/src/microsoft/vulkan/dzn_image.c b/src/microsoft/vulkan/dzn_image.c
-index b67d131..3ca641f 100644
+index b67d131..8d073e5 100644
 --- a/src/microsoft/vulkan/dzn_image.c
 +++ b/src/microsoft/vulkan/dzn_image.c
 @@ -904,6 +904,22 @@ dzn_GetImageMemoryRequirements2(VkDevice _device,
        info = dzn_ID3D12Device4_GetResourceAllocationInfo(device->dev, 0, 1, &image->desc);
     }
  
-+   /* D3D12 no explica por que rechaza un recurso: devuelve este tamano imposible. Al menos
-+    * que se vea la descripcion, que es donde esta el problema. */
++   /* D3D12 does not explain why it turns a resource down: it returns this impossible size. At least
++    * let the description show, which is where the problem is. */
 +   if (info.SizeInBytes == UINT64_MAX) {
-+      fprintf(stderr, "dzn: D3D12 rechaza la imagen: dim %u, DXGI_FORMAT %u, %llux%llux%u, "
-+                      "%u mips, %u muestras (calidad %u), layout %u, flags 0x%x, "
++      fprintf(stderr, "dzn: D3D12 turns the image down: dim %u, DXGI_FORMAT %u, %llux%llux%u, "
++                      "%u mips, %u samples (quality %u), layout %u, flags 0x%x, "
 +                      "castables %u, VkFormat %u, usage 0x%x\n",
 +              (unsigned)image->desc.Dimension, (unsigned)image->desc.Format,
 +              (unsigned long long)image->desc.Width, (unsigned long long)image->desc.Height,
@@ -552,10 +1306,104 @@ index b67d131..3ca641f 100644
        .size = info.SizeInBytes,
        .alignment = info.Alignment,
 diff --git a/src/microsoft/vulkan/dzn_pipeline.c b/src/microsoft/vulkan/dzn_pipeline.c
-index 65ccc0e..99c13c7 100644
+index 65ccc0e..8dbb3bd 100644
 --- a/src/microsoft/vulkan/dzn_pipeline.c
 +++ b/src/microsoft/vulkan/dzn_pipeline.c
-@@ -420,11 +420,17 @@ dzn_pipeline_compile_shader(struct dzn_device *device,
+@@ -38,8 +38,12 @@
+ #include "vk_pipeline.h"
+ #include "vk_pipeline_cache.h"
+ 
++#include "util/os_time.h"
++#include "util/u_atomic.h"
+ #include "util/u_debug.h"
+ 
++#include <inttypes.h>
++
+ #define d3d12_pipeline_state_stream_new_desc(__stream, __maxstreamsz, __id, __type, __desc) \
+    __type *__desc; \
+    do { \
+@@ -170,6 +174,80 @@ dzn_cached_blob_create(struct vk_device *device,
+    return &blob->base;
+ }
+ 
++/* ---------------------------------------------------------------------------
++ * How long D3D12 takes to create the pipeline state objects.
++ *
++ * The blobs above only keep DXIL, so every run pays again for the expensive
++ * half of a pipeline: the D3D12 driver turning that DXIL into the GPU's own
++ * code. D3D12 has three ways to keep the result, and on an Xbox in developer
++ * mode none works, whatever CheckFeatureSupport(SHADER_CACHE) says (0x63):
++ * GetCachedBlob() and CreatePipelineLibrary() -- even an empty one -- answer
++ * DXGI_ERROR_DEVICE_REMOVED, and ShaderCacheControl(ENABLE) E_INVALIDARG. So
++ * a PSO has to be created off the thread that draws, and as few as possible.
++ *
++ * DZN_PSO_STATS=1 prints how many were created, how long they took, and above
++ * all how many had to be created while recording a draw: each of those is a
++ * hitch on the screen. DZN_PSO_STATS=2 adds a line for each one, with the size
++ * of its shaders.
++ */
++static struct {
++   int64_t compiled, compiled_ns;
++   int64_t in_draw, in_draw_ns, in_draw_longest_ns;
++   int64_t last_print_ns;
++} dzn_pso_stats;
++
++static int
++dzn_pso_stats_level(void)
++{
++   static int level = -1;
++   if (level < 0) {
++      const char *v = getenv("DZN_PSO_STATS");
++      level = v ? atoi(v) : 0;
++   }
++   return level;
++}
++
++static void
++dzn_pso_print_stats(int64_t now)
++{
++   int64_t last = p_atomic_read(&dzn_pso_stats.last_print_ns);
++   if (dzn_pso_stats_level() < 1 || now - last < 5 * 1000000000ll ||
++       p_atomic_cmpxchg(&dzn_pso_stats.last_print_ns, last, now) != last)
++      return;
++
++   fprintf(stderr,
++           "dzn: PSOs: %" PRId64 " compiled in %.0f ms; while drawing: %" PRId64 " in %.0f ms (longest %.0f)\n",
++           dzn_pso_stats.compiled, dzn_pso_stats.compiled_ns / 1e6,
++           dzn_pso_stats.in_draw, dzn_pso_stats.in_draw_ns / 1e6,
++           dzn_pso_stats.in_draw_longest_ns / 1e6);
++}
++
++static HRESULT
++dzn_create_graphics_pso(struct dzn_device *device,
++                        const struct dzn_graphics_pipeline *pipeline,
++                        const D3D12_PIPELINE_STATE_STREAM_DESC *stream_desc,
++                        ID3D12PipelineState **state)
++{
++   const int64_t start = os_time_get_nano();
++   HRESULT hres = ID3D12Device4_CreatePipelineState(device->dev, stream_desc,
++                                                    &IID_ID3D12PipelineState,
++                                                    (void **)state);
++   const int64_t now = os_time_get_nano();
++   const int64_t n = p_atomic_inc_return(&dzn_pso_stats.compiled);
++   p_atomic_add(&dzn_pso_stats.compiled_ns, now - start);
++
++   if (dzn_pso_stats_level() >= 2) {
++      const D3D12_SHADER_BYTECODE *vs = pipeline->templates.shaders[MESA_SHADER_VERTEX].bc;
++      const D3D12_SHADER_BYTECODE *ps = pipeline->templates.shaders[MESA_SHADER_FRAGMENT].bc;
++      fprintf(stderr, "dzn: pso %" PRId64 ": %.1f ms, vs %u, ps %u, at %.1f, thread %u\n", n, (now - start) / 1e6,
++              vs ? (unsigned)vs->BytecodeLength : 0, ps ? (unsigned)ps->BytecodeLength : 0,
++              now / 1e6, (unsigned)GetCurrentThreadId());
++   }
++
++   dzn_pso_print_stats(now);
++   return hres;
++}
++
+ static VkResult
+ dzn_graphics_pipeline_prepare_for_variants(struct dzn_device *device,
+                                            struct dzn_graphics_pipeline *pipeline)
+@@ -420,11 +498,17 @@ dzn_pipeline_compile_shader(struct dzn_device *device,
        container_of(device->vk.physical, struct dzn_physical_device, vk);
     struct nir_to_dxil_options opts = {
        .environment = DXIL_ENVIRONMENT_VULKAN,
@@ -564,37 +1412,229 @@ index 65ccc0e..99c13c7 100644
 -         (device->vk.enabled_extensions.KHR_shader_float16_int8 ||
 -          device->vk.enabled_features.shaderFloat16 ||
 -          device->vk.enabled_features.shaderInt16),
-+      /* ⚠⚠ Si el hardware no tiene operaciones nativas de 16 bits, se bajan SIEMPRE. La
-+       * condicion de arriba —bajarlos solo si la aplicacion pidio float16/int16— da por hecho
-+       * que, sin esas features, los 16 bits solo pueden venir de min-precision, que DXIL sabe
-+       * representar. No es cierto: un SPIR-V puede traer tipos de 16 bits de verdad igualmente,
-+       * y entonces CreateVertexShader los rechaza con
-+       *     «Shader uses native 16bit ops, but the device does not support this»
-+       * la creacion del PSO falla, dzn_graphics_pipeline_get_state() devuelve NULL, nadie llama
-+       * a SetPipelineState y el dibujo sale no-op: no pinta, sin error ni rastro en Vulkan.
-+       * En una Xbox Series X eso dejaba el escenario del juego en negro mientras el resto de la
-+       * pantalla —los dibujos cuyos shaders no usan 16 bits— se veia bien. */
++      /* If the hardware has no native 16-bit operations, they are ALWAYS lowered. The condition above
++       * (lower them only if the application asked for float16/int16) takes it for granted that,
++       * without those features, 16 bits can only come from min-precision, which DXIL can represent. It
++       * is not so: a SPIR-V may carry real 16-bit types all the same, and then CreateVertexShader turns
++       * them down with
++       *     "Shader uses native 16bit ops, but the device does not support this"
++       * creating the PSO fails, dzn_graphics_pipeline_get_state() returns NULL, nobody calls
++       * SetPipelineState and the draw comes out as a no-op: it paints nothing, with no error and no
++       * trace in Vulkan. On an Xbox Series X that left a game's whole stage black while the rest of
++       * the screen (the draws whose shaders use no 16 bits) looked right. */
 +      .lower_int16 = !pdev->options4.Native16BitShaderOpsSupported,
        .shader_model_max = dzn_get_shader_model(pdev),
        .input_clip_size = input_clip_size,
        .advanced_texture_ops = pdev->options14.AdvancedTextureOpsSupported,
+@@ -1377,6 +1461,7 @@ dzn_graphics_pipeline_translate_rast(struct dzn_device *device,
+       desc->CullMode = translate_cull_mode(in_rast->cullMode);
+       desc->FrontCounterClockwise =
+          in_rast->frontFace == VK_FRONT_FACE_COUNTER_CLOCKWISE;
++      pipeline->zsa.depth_bias_enable = in_rast->depthBiasEnable;
+       if (in_rast->depthBiasEnable) {
+          if (rast_type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1)
+             ((D3D12_RASTERIZER_DESC1 *)desc)->DepthBias = in_rast->depthBiasConstantFactor;
+@@ -1857,6 +1942,11 @@ dzn_graphics_pipeline_destroy(struct dzn_graphics_pipeline *pipeline,
+    vk_free2(&pipeline->base.base.device->alloc, alloc, pipeline);
+ }
+ 
++static struct hash_entry *
++dzn_graphics_pipeline_create_variant(struct dzn_device *device,
++                                     struct dzn_graphics_pipeline *pipeline,
++                                     const struct dzn_graphics_pipeline_variant_key *masked_key);
++
+ static VkResult
+ dzn_graphics_pipeline_create(struct dzn_device *device,
+                              VkPipelineCache cache,
+@@ -2057,15 +2147,31 @@ dzn_graphics_pipeline_create(struct dzn_device *device,
+    }
+ 
+    if (!pipeline->variants) {
+-      hres = ID3D12Device4_CreatePipelineState(device->dev, stream_desc,
+-                                               &IID_ID3D12PipelineState,
+-                                               (void **)&pipeline->base.state);
++      hres = dzn_create_graphics_pso(device, pipeline, stream_desc, &pipeline->base.state);
+       if (FAILED(hres)) {
+          ret = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+          goto out;
+       }
+ 
+       dzn_graphics_pipeline_cleanup_dxil_shaders(pipeline);
++   } else if (!pipeline->zsa.stencil_test.dynamic_compare_mask &&
++              !pipeline->zsa.stencil_test.dynamic_write_mask &&
++              (!pipeline->zsa.dynamic_depth_bias ||
++               pdev->options16.DynamicDepthBiasSupported)) {
++      /* Only the strip cut value is open, and it follows the size of the
++       * indices, which the pipeline does not say. Create both now instead of
++       * in the middle of the first draw: they share the shaders, so the
++       * second one costs the driver little. */
++      static const D3D12_INDEX_BUFFER_STRIP_CUT_VALUE cuts[] = {
++         D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF,
++         D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF,
++      };
++      for (uint32_t i = 0; i < ARRAY_SIZE(cuts); i++) {
++         const struct dzn_graphics_pipeline_variant_key key = {
++            .ib_strip_cut = cuts[i],
++         };
++         dzn_graphics_pipeline_create_variant(device, pipeline, &key);
++      }
+    }
+ 
+    dzn_graphics_pipeline_cleanup_nir_shaders(pipeline);
+@@ -2180,6 +2286,50 @@ update_stencil_state(struct dzn_physical_device *pdev,
+    }
+ }
+ 
++static struct hash_entry *
++dzn_graphics_pipeline_create_variant(struct dzn_device *device,
++                                     struct dzn_graphics_pipeline *pipeline,
++                                     const struct dzn_graphics_pipeline_variant_key *masked_key)
++{
++   struct dzn_physical_device *pdev =
++      container_of(device->vk.physical, struct dzn_physical_device, vk);
++   struct dzn_graphics_pipeline_variant *variant =
++      rzalloc(pipeline->variants, struct dzn_graphics_pipeline_variant);
++   variant->key = *masked_key;
++
++   uintptr_t stream_buf[MAX_GFX_PIPELINE_STATE_STREAM_SIZE / sizeof(uintptr_t)];
++   D3D12_PIPELINE_STATE_STREAM_DESC stream_desc = {
++      .SizeInBytes = pipeline->templates.stream_desc.SizeInBytes,
++      .pPipelineStateSubobjectStream = stream_buf,
++   };
++
++   memcpy(stream_buf, pipeline->templates.stream_buf, stream_desc.SizeInBytes);
++
++   D3D12_INDEX_BUFFER_STRIP_CUT_VALUE *ib_strip_cut =
++      dzn_graphics_pipeline_get_desc(pipeline, stream_buf, ib_strip_cut);
++   if (ib_strip_cut)
++      *ib_strip_cut = masked_key->ib_strip_cut;
++
++   D3D12_RASTERIZER_DESC *rast =
++      dzn_graphics_pipeline_get_desc(pipeline, stream_buf, rast);
++   if (!pdev->options16.DynamicDepthBiasSupported && rast &&
++       pipeline->zsa.dynamic_depth_bias && pipeline->zsa.depth_bias_enable) {
++      rast->DepthBias = translate_depth_bias(masked_key->depth_bias.constant_factor);
++      rast->DepthBiasClamp = masked_key->depth_bias.clamp;
++      rast->SlopeScaledDepthBias = masked_key->depth_bias.slope_factor;
++   }
++
++   update_stencil_state(pdev, pipeline, stream_buf, masked_key);
++
++   ASSERTED HRESULT hres =
++      dzn_create_graphics_pso(device, pipeline, &stream_desc, &variant->state);
++   assert(!FAILED(hres));
++   struct hash_entry *he =
++      _mesa_hash_table_insert(pipeline->variants, &variant->key, variant);
++   assert(he);
++   return he;
++}
++
+ ID3D12PipelineState *
+ dzn_graphics_pipeline_get_state(struct dzn_graphics_pipeline *pipeline,
+                                 const struct dzn_graphics_pipeline_variant_key *key)
+@@ -2199,7 +2349,7 @@ dzn_graphics_pipeline_get_state(struct dzn_graphics_pipeline *pipeline,
+ 
+    if (!pdev->options16.DynamicDepthBiasSupported &&
+        dzn_graphics_pipeline_get_desc_template(pipeline, rast) &&
+-       pipeline->zsa.dynamic_depth_bias)
++       pipeline->zsa.dynamic_depth_bias && pipeline->zsa.depth_bias_enable)
+       masked_key.depth_bias = key->depth_bias;
+ 
+    mask_key_for_stencil_state(pdev, pipeline, key, &masked_key);
+@@ -2207,45 +2357,24 @@ dzn_graphics_pipeline_get_state(struct dzn_graphics_pipeline *pipeline,
+    struct hash_entry *he =
+       _mesa_hash_table_search(pipeline->variants, &masked_key);
+ 
+-   struct dzn_graphics_pipeline_variant *variant;
+-
+    if (!he) {
+-      variant = rzalloc(pipeline->variants, struct dzn_graphics_pipeline_variant);
+-      variant->key = masked_key;
+-
+-      uintptr_t stream_buf[MAX_GFX_PIPELINE_STATE_STREAM_SIZE / sizeof(uintptr_t)];
+-      D3D12_PIPELINE_STATE_STREAM_DESC stream_desc = {
+-         .SizeInBytes = pipeline->templates.stream_desc.SizeInBytes,
+-         .pPipelineStateSubobjectStream = stream_buf,
+-      };
+-
+-      memcpy(stream_buf, pipeline->templates.stream_buf, stream_desc.SizeInBytes);
+-
+-      D3D12_INDEX_BUFFER_STRIP_CUT_VALUE *ib_strip_cut =
+-         dzn_graphics_pipeline_get_desc(pipeline, stream_buf, ib_strip_cut);
+-      if (ib_strip_cut)
+-         *ib_strip_cut = masked_key.ib_strip_cut;
+-
+-      D3D12_RASTERIZER_DESC *rast =
+-         dzn_graphics_pipeline_get_desc(pipeline, stream_buf, rast);
+-      if (!pdev->options16.DynamicDepthBiasSupported && rast && pipeline->zsa.dynamic_depth_bias) {
+-         rast->DepthBias = translate_depth_bias(masked_key.depth_bias.constant_factor);
+-         rast->DepthBiasClamp = masked_key.depth_bias.clamp;
+-         rast->SlopeScaledDepthBias = masked_key.depth_bias.slope_factor;
+-      }
+-
+-      update_stencil_state(pdev, pipeline, stream_buf, &masked_key);
+-
+-      ASSERTED HRESULT hres = ID3D12Device4_CreatePipelineState(device->dev, &stream_desc,
+-                                                                &IID_ID3D12PipelineState,
+-                                                                (void**)(&variant->state));
+-      assert(!FAILED(hres));
+-      he = _mesa_hash_table_insert(pipeline->variants, &variant->key, variant);
+-      assert(he);
+-   } else {
+-      variant = he->data;
++      const int64_t start = os_time_get_nano();
++      he = dzn_graphics_pipeline_create_variant(device, pipeline, &masked_key);
++      const int64_t ns = os_time_get_nano() - start;
++      p_atomic_inc(&dzn_pso_stats.in_draw);
++      p_atomic_add(&dzn_pso_stats.in_draw_ns, ns);
++      if (ns > p_atomic_read(&dzn_pso_stats.in_draw_longest_ns))
++         p_atomic_set(&dzn_pso_stats.in_draw_longest_ns, ns);
++      if (dzn_pso_stats_level() >= 1)
++         fprintf(stderr, "dzn: pso while drawing: %.1f ms, strip cut %u, bias %g %g %g, stencil %02x %02x %02x %02x\n",
++                 ns / 1e6, (unsigned)masked_key.ib_strip_cut, masked_key.depth_bias.constant_factor,
++                 masked_key.depth_bias.slope_factor, masked_key.depth_bias.clamp,
++                 masked_key.stencil_test.front.compare_mask, masked_key.stencil_test.front.write_mask,
++                 masked_key.stencil_test.back.compare_mask, masked_key.stencil_test.back.write_mask);
+    }
+ 
++   struct dzn_graphics_pipeline_variant *variant = he->data;
++
+    if (variant->state)
+       ID3D12PipelineState_AddRef(variant->state);
+ 
 diff --git a/src/microsoft/vulkan/dzn_private.h b/src/microsoft/vulkan/dzn_private.h
-index 9b1f5ab..1832173 100644
+index 9b1f5ab..7f85e36 100644
 --- a/src/microsoft/vulkan/dzn_private.h
 +++ b/src/microsoft/vulkan/dzn_private.h
-@@ -588,6 +588,10 @@ struct dzn_graphics_pipeline_variant {
+@@ -557,6 +557,7 @@ struct dzn_cmd_buffer_push_constant_state {
+ struct dzn_rendering_attachment {
+    struct dzn_image_view *iview;
+    VkImageLayout layout;
++   bool was_general; /* and is moved to an attachment layout while it is one (legacy barriers) */
+    struct {
+       VkResolveModeFlagBits mode;
+       struct dzn_image_view *iview;
+@@ -588,6 +589,10 @@ struct dzn_graphics_pipeline_variant {
  
  struct dzn_cmd_buffer_state {
     const struct dzn_pipeline *pipeline;
-+   /* ⚠ El PSO que de verdad se ato en el command list. No basta con `pipeline->state`: un
-+    * pipeline con variantes lo tiene a NULL y el bueno sale de dzn_graphics_pipeline_get_state().
-+    * Ver dzn_cmd_buffer_update_pipeline(). */
++   /* The PSO that was really bound in the command list. `pipeline->state` is not enough: a pipeline
++    * with variants has it at NULL and the right one comes out of dzn_graphics_pipeline_get_state().
++    * See dzn_cmd_buffer_update_pipeline(). */
 +   ID3D12PipelineState *pipeline_state;
     struct dzn_descriptor_heap *heaps[NUM_POOL_TYPES];
     struct dzn_graphics_pipeline_variant_key pipeline_variant;
     struct {
+@@ -980,6 +985,7 @@ struct dzn_graphics_pipeline {
+          float min, max;
+       } depth_bounds;
+       bool dynamic_depth_bias;
++      bool depth_bias_enable;
+       DXGI_FORMAT ds_fmt;
+    } zsa;
+ 
 diff --git a/src/vulkan/runtime/vk_log.c b/src/vulkan/runtime/vk_log.c
-index 2442219..9fa196d 100644
+index 2442219..a916d80 100644
 --- a/src/vulkan/runtime/vk_log.c
 +++ b/src/vulkan/runtime/vk_log.c
 @@ -21,6 +21,8 @@
@@ -610,15 +1650,15 @@ index 2442219..9fa196d 100644
  
     const char *error_str = vk_Result_to_str(error);
  
-+   /* Sin capas de validacion ni depurador (una Xbox en modo desarrollador), esta linea es
-+    * la unica forma de saber donde nacio un error que luego aparece en otro sitio. Apagada
-+    * por omision: hay errores que son parte del funcionamiento normal —un pool de
-+    * descriptores que se llena— y escribirlos todos cuesta mas que el propio dibujo. */
++   /* Without validation layers or a debugger (an Xbox in developer mode) this line is the only way to
++    * know where an error was born that then shows up somewhere else. Off by default: there are errors
++    * that are part of normal operation (a descriptor pool that fills up), and writing them all costs
++    * more than the drawing itself. */
 +   static int trazar = -1;
 +   if (trazar < 0)
 +      trazar = getenv("MESA_TRACE_ERRORS") != NULL;
 +   if (trazar) {
-+      fprintf(stderr, "dzn: %s en %s:%d\n", error_str, file, line);
++      fprintf(stderr, "dzn: %s at %s:%d\n", error_str, file, line);
 +      fflush(stderr);
 +   }
 +
@@ -626,18 +1666,18 @@ index 2442219..9fa196d 100644
      *
      *    "VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT specifies use of
 diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win32.cpp
-index 6929684..36c8744 100644
+index 6929684..f742b90 100644
 --- a/src/vulkan/wsi/wsi_common_win32.cpp
 +++ b/src/vulkan/wsi/wsi_common_win32.cpp
 @@ -42,6 +42,15 @@
  
  #include <dcomp.h>
  
-+/* En UWP (Xbox incluida) no hay ventanas de escritorio ni compositor al que colgar una
-+ * visual: lo que la superficie guarda en «hwnd» es el CoreWindow de la aplicacion y la
-+ * cadena se crea con CreateSwapChainForCoreWindow, que presenta directo a la pantalla. */
-+/* Mesa se compila con los encabezados de escritorio a proposito (igual que en rpcs3-xbox),
-+ * asi que WINAPI_FAMILY no delata nada: la marca la pone mesa_uwp_compat.h. */
++/* In UWP (Xbox included) there are no desktop windows and no compositor to hang a visual from: what
++ * the surface keeps in "hwnd" is the application's CoreWindow, and the swapchain is created with
++ * CreateSwapChainForCoreWindow, which presents straight to the screen. */
++/* Mesa is compiled against the desktop headers on purpose, so WINAPI_FAMILY gives nothing away: the
++ * mark is set by mesa_uwp_compat.h. */
 +#ifndef MESA_WSI_UWP
 +#define MESA_WSI_UWP 0
 +#endif
@@ -651,7 +1691,7 @@ index 6929684..36c8744 100644
     if (chain->surface->current_swapchain != chain) {
 -      chain->surface->visual->SetContent(chain->dxgi);
 -      chain->wsi->dxgi.dcomp->Commit();
-+      /* En UWP no hay visual: la cadena de CoreWindow presenta por si misma. */
++      /* In UWP there is no visual: the CoreWindow's swapchain presents by itself. */
 +      if (chain->surface->visual) {
 +         chain->surface->visual->SetContent(chain->dxgi);
 +         chain->wsi->dxgi.dcomp->Commit();
@@ -664,14 +1704,14 @@ index 6929684..36c8744 100644
  
     IDXGISwapChain1 *swapchain1;
 +#if MESA_WSI_UWP
-+   /* Una cadena de CoreWindow siempre es destino de dibujo, diga lo que diga el usage de
-+    * Vulkan: con BufferUsage 0 DXGI la rechaza. */
++   /* A CoreWindow swapchain is always a render target, whatever Vulkan's usage says: with a
++    * BufferUsage of 0 DXGI turns it down. */
 +   desc.BufferUsage |= DXGI_USAGE_RENDER_TARGET_OUTPUT;
 +   {
 +      HRESULT hr = factory->CreateSwapChainForCoreWindow(
 +         queue, (IUnknown *)surface->base.hwnd, &desc, NULL, &swapchain1);
 +      if (FAILED(hr)) {
-+         fprintf(stderr, "dzn: CreateSwapChainForCoreWindow(%ux%u, %u imagenes) = 0x%08lx\n",
++         fprintf(stderr, "dzn: CreateSwapChainForCoreWindow(%ux%u, %u images) = 0x%08lx\n",
 +                 desc.Width, desc.Height, desc.BufferCount, (unsigned long)hr);
 +         return VK_ERROR_INITIALIZATION_FAILED;
 +      }
@@ -680,7 +1720,7 @@ index 6929684..36c8744 100644
 +         return VK_ERROR_INITIALIZATION_FAILED;
 +      }
 +      swapchain1->Release();
-+      /* Sin visual que componer, esta cadena ya es la que se ve. */
++      /* With no visual to compose, this swapchain is already what is seen. */
 +      surface->current_swapchain = chain;
 +      return VK_SUCCESS;
 +   }

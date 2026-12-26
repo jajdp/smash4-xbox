@@ -2,36 +2,25 @@
 
 *(English: [ASSETS.md](ASSETS.md))*
 
-`package/Assets/` está vacía a propósito, y el empaquetado se para hasta que la llenes. Un
-mosaico de esto sería arte del propio juego, que es de Nintendo; quien empaqueta pone el suyo.
+`package/Assets/` está vacía a propósito: un mosaico de esto sería arte del propio juego, que es de Nintendo. No tienes que hacer nada al
+respecto: al empaquetar se dibuja uno provisional por cada uno que falte, un **4** sobre fondo oscuro, y el juego se instala y arranca con
+esos.
 
-## Lo que pide el manifiesto
+Para usar los tuyos, ponlos en `package/Assets/` con estos nombres y medidas, y vuelve a empaquetar con una versión más alta. Los nombres a
+la derecha de una «y» son opcionales.
 
 | Archivo | Tamaño | Dónde sale |
 |---|---|---|
-| `Square44x44Logo.png` | 44×44 | El icono pequeño |
-| `Square44x44Logo.scale-200.png` | 88×88 | El mismo, en un panel 4K |
+| `Square44x44Logo.png` y `Square44x44Logo.scale-200.png` | 88×88 | El icono pequeño |
 | `Square44x44Logo.targetsize-24_altform-unplated.png` | 24×24 | En listas, sin placa detrás |
-| `Square150x150Logo.png` | 150×150 | El mosaico mediano |
-| `Square150x150Logo.scale-200.png` | 300×300 | El mismo, escalado |
-| `Wide310x150Logo.png` | 310×150 | El mosaico ancho: este es el que se ve en la consola |
-| `SplashScreen.png` | 620×300 | Mientras carga |
-| `SplashScreen.scale-200.png` | 1240×600 | El mismo, escalado |
+| `Square150x150Logo.png` y `Square150x150Logo.scale-200.png` | 300×300 | El mosaico mediano |
+| `Wide310x150Logo.png` y `Wide310x150Logo.scale-200.png` | 620×300 | El mosaico ancho |
+| `SplashScreen.png` y `SplashScreen.scale-200.png` | 1240×600 | Mientras carga |
 | `StoreLogo.png` | 50×50 | En listados |
-| `LockScreenLogo.png` | 24×24 | Monocromo, con transparencia |
+| `StoreLogo.scale-200.png` | 100×100 | El mismo, escalado |
 
-Todos PNG de 32 bits con canal alfa. El manifiesto pone `BackgroundColor="transparent"`, así que
-un mosaico con fondo transparente toma el color del panel.
+Todos en PNG. Dos cosas que conviene saber:
 
-## Dos cosas que muerden
-
-* **Un mosaico de más de 200 KB hace que el paso de recursos de MSBuild se arrastre**, y con un
-  juego grande parece que la compilación se colgó. Mantenlos pequeños: son iconos.
-* **Quítales los metadatos.** Un PNG exportado de un editor puede llevar trozos `tEXt`, `iTXt` o
-  `eXIf` con tu nombre de usuario, tu máquina o la ruta completa del original. Viajan dentro del
-  paquete.
-
-## Si solo quieres algo con lo que compilar
-
-Cualquier provisional vale: un color plano con una letra basta para pasar el empaquetado y ver
-que la cosa arranca. Cámbialo antes de enseñárselo a nadie.
+* **Ninguno de más de 200 KB.** Son iconos, y las herramientas de empaquetado de Windows se arrastran con los grandes.
+* **Quítales los metadatos.** Un PNG exportado de un editor puede llevar tu nombre de usuario, tu máquina o la ruta completa del original, y
+  todo eso viaja dentro del paquete.

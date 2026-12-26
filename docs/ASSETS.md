@@ -2,37 +2,25 @@
 
 *(Español: [ASSETS.es.md](ASSETS.es.md))*
 
-`package/Assets/` is empty on purpose, and the build will stop until you fill it. A tile for
-this would be the game's own artwork, which is Nintendo's; whoever packages it supplies their
-own.
+`package/Assets/` is empty on purpose: a tile for this would be the game's own artwork, which is Nintendo's. You do not have to do
+anything about it: packaging draws a plain placeholder for each one that is missing, a **4** on a dark background, and the game
+installs and starts with those.
 
-## What the manifest asks for
+To use your own, put them in `package/Assets/` with these names and sizes, and package again with a higher version. The names on the right
+of an “and” are optional.
 
 | File | Size | Where it shows |
 |---|---|---|
-| `Square44x44Logo.png` | 44×44 | The small icon |
-| `Square44x44Logo.scale-200.png` | 88×88 | The same, on a 4K dashboard |
+| `Square44x44Logo.png` and `Square44x44Logo.scale-200.png` | 88×88 | The small icon |
 | `Square44x44Logo.targetsize-24_altform-unplated.png` | 24×24 | Lists, with no plate behind it |
-| `Square150x150Logo.png` | 150×150 | The medium tile |
-| `Square150x150Logo.scale-200.png` | 300×300 | The same, scaled |
-| `Wide310x150Logo.png` | 310×150 | The wide tile — this is the one you see on the console |
-| `SplashScreen.png` | 620×300 | While it loads |
-| `SplashScreen.scale-200.png` | 1240×600 | The same, scaled |
+| `Square150x150Logo.png` and `Square150x150Logo.scale-200.png` | 300×300 | The medium tile |
+| `Wide310x150Logo.png` and `Wide310x150Logo.scale-200.png` | 620×300 | The wide tile |
+| `SplashScreen.png` and `SplashScreen.scale-200.png` | 1240×600 | While it loads |
 | `StoreLogo.png` | 50×50 | Listings |
-| `LockScreenLogo.png` | 24×24 | Monochrome, with transparency |
+| `StoreLogo.scale-200.png` | 100×100 | The same, scaled |
 
-All PNG, 32-bit with an alpha channel. The manifest sets `BackgroundColor="transparent"`, so a
-tile with a transparent background takes the dashboard's colour.
+All of them PNG. Two things to know:
 
-## Two things that will bite you
-
-* **A tile over 200 KB makes MSBuild's resource step crawl**, and on a large set it can look
-  like the build hung. Keep them small; they are icons.
-* **Strip the metadata.** A PNG exported from an editor can carry `tEXt`, `iTXt` or `eXIf`
-  chunks with your user name, your machine or the full path of the source file. They travel
-  inside the package.
-
-## If you just want something to build with
-
-Any placeholder works — a flat colour with a letter on it is enough to get through packaging and
-see the thing boot. Replace it before you show it to anyone.
+* **Keep each one under 200 KB.** They are icons, and Windows' packaging tools slow down badly with large ones.
+* **Strip the metadata.** A PNG exported from an editor can carry your user name, your machine or the full path of the source file, and
+  all of that travels inside the package.

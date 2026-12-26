@@ -18,9 +18,9 @@
 
 #include <intrin.h>
 
-/* Esta compilacion va dentro de un AppContainer: no hay ventanas de escritorio ni
- * DirectComposition de escritorio, y la cadena de intercambio se crea sobre el CoreWindow.
- * Lo lee src/vulkan/wsi/wsi_common_win32.cpp. */
+/* This build goes inside an AppContainer: there are no desktop windows and no desktop
+ * DirectComposition, and the swapchain is created on the CoreWindow.
+ * src/vulkan/wsi/wsi_common_win32.cpp reads it. */
 #define MESA_WSI_UWP 1
 
 #ifndef MESA_UWP_COMPAT_INTERLOCKED

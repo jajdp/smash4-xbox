@@ -1,5 +1,56 @@
 # Changelog
 
+## 0.4.0 — 2026-12-25
+
+**Still a work in progress**, with bugs and performance problems to be expected. But it is now a game one can play, tested on an
+**Xbox Series X** and an **Xbox Series S**: from 23-32 FPS and stops of up to nineteen seconds to 57-60 in a match of
+four, at 3840×2160 on the first and 2560×1440 on the second, with sound, controller and saves. The 40 stages were played one after
+another on both without a crash.
+
+**The recipe**
+
+* **The one published until now could not be followed.** It had never been tried from an empty folder, and it stopped halfway:
+  uwp-dep's default branch does not have the SDL3 the port needs, the libraries had no build script, and the package was missing
+  pieces. Now `preparar.ps1` downloads everything in fixed versions, checked, and applies the patches; `traducir.ps1` turns the dump
+  into code without having to build the PC version; `compilar-todo.ps1` builds the rest. Every step was run on an empty folder.
+* `consola.py` replaces `xbox-portal.ps1` and `partir-volcado.ps1`. It installs, uploads the dump straight from the PC, cutting the large
+  files as it goes, and picks up where it was if interrupted. It asks for the portal's password once and keeps it outside this folder.
+* The dump goes in `game`, `update` and `dlc`. `rutas.txt` is only needed for something else, such as mods.
+* Packaging picks the signing certificate by name when there are several, draws the tiles that are missing, and can build the **seed**, a
+  tiny first package for consoles that say there is no space when there is.
+* `probar-en-el-pc.ps1` and `mesa-compilar.ps1` are gone. Dozen for the desktop is `compilar-dozen.ps1 -Escritorio`.
+
+**Speed**
+
+* Pipelines are prepared in the background from the moment the game opens, the last ones used first. A draw whose pipeline is not ready is
+  skipped instead of stopping the game, and a new scene is held back until it is complete, six seconds at most.
+* Dozen compiles a pipeline in 136 ms instead of 603.
+* The picture's resolution depends on the console model.
+* Textures and render targets that are no longer used are dropped. With the `expandedResources` capability, the game has 5 GB.
+* The Wii U's memory allocator finds a free hole without walking all of them. One stage took eleven seconds longer than the others for
+  that reason.
+
+**What looked wrong**
+
+* Bright shapes and stretched models for a single frame: the notices of what the game writes are now applied in the order of its
+  submissions, and the small ones carry their contents.
+* The hand of the character selection flickered: a buffer written by the GPU was being overwritten with the old copy.
+* A dark patch at the bottom right of the picture, and garbage in new images: four barriers that Dozen got wrong or left out.
+* Miis have a face, a portrait and a fighter, if you bring the console's own two files.
+* Dates came out as 0/0/1986: the console said it was European.
+
+**Sound**
+
+* The Game Boy music inside the game came out chopped, and the Masterpieces demos were silent.
+
+**Also**
+
+* The port's menu, with the counter's position, the language and *Quit game*. R3 switches the FPS counter.
+* The modes that used to close the game or leave it waiting for ever: Smash Tour, the ones that look for a 3DS, and those that ask for a
+  name on the keyboard.
+* **Mesa**: twelve bugs fixed so far. [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md#twelve-bugs-in-dozen) lists them.
+* `patches/smash4pc-xbox.patch` is now 6,702 added lines over 60 files; `patches/mesa-dozen-xbox.patch`, 1,028 added lines over 14 files.
+
 ## 0.3.0 — 2026-11-05
 
 The console draws **everything**, and without a crutch: title screen, main menu, the attract
