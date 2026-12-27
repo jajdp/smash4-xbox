@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.1 — 2026-12-27
+
+* **The download now says the same as the front page.** The Series S has been played with a controller and its music heard;
+  the README inside the 0.4.0 download still said it had only been driven by a script. The recipe is the same.
+
 ## 0.4.0 — 2026-12-25
 
 **Still a work in progress**, with bugs and performance problems to be expected. But it is now a game one can play, tested on an
