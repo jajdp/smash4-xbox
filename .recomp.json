@@ -1,0 +1,64 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Super Smash Bros. for Wii U",
+  "wikidata": "Q41359742",
+  "system": "Wii U",
+  "type": "recomp",
+  "original": {
+    "region": "USA",
+    "revision": "Update 304",
+    "serial": "WUP-P-AXFE"
+  },
+  "optional": [
+    {
+      "system": "Wii U",
+      "adds": "The downloadable fighters and stages (DLC).",
+      "files": [
+        {
+          "name": "Super Smash Bros. for Wii U DLC (WUP-M-AXFE)"
+        }
+      ]
+    }
+  ],
+  "project": "Smash4PC for Xbox (UWP port)",
+  "status": "playable",
+  "targets": [
+    "Xbox Series"
+  ],
+  "toolchain": [
+    "Cafe-recomp",
+    "Mesa"
+  ],
+  "approach": "UWP port of Smash4PC, a static recompilation on cafe-recomp; it draws with Vulkan, which Dozen (Mesa) turns into Direct3D 12.",
+  "started": "2026-11-03",
+  "maintainers": [
+    {
+      "name": "jajdp",
+      "link": "https://github.com/jajdp"
+    }
+  ],
+  "links": [
+    {
+      "label": "Original project",
+      "url": "https://github.com/josiahg2502-glitch/Smash4PC"
+    },
+    {
+      "label": "Wii U runtime",
+      "url": "https://github.com/Petexy/Golden-Fist-Launcher"
+    }
+  ],
+  "help": [
+    "Take our twelve Dozen fixes to the Mesa project",
+    "Check the gamma of single-channel sRGB textures",
+    "Network play on the console: today it is left out of the build",
+    "Share memory with the GPU: the Xbox refuses it and half a GB is lost"
+  ],
+  "tags": [
+    "xbox",
+    "uwp",
+    "dev-mode",
+    "fighting",
+    "4K"
+  ],
+  "notes": "This is a port: the recompilation is Smash4PC, by JosiahG, on top of cafe-recomp, by Petexy. This repository has what the Xbox needs, as a recipe to build it, with no executables. It is played with a controller: a match of four runs at 57-60 FPS on Series X (4K) and at 59-60 on Series S (1440p). Videos do not play, the controller does not rumble and there is no network play. The first minutes of every session are the slowest, while the console prepares the graphics."
+}
