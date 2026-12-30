@@ -3,7 +3,7 @@
 *(English: [HOW-IT-WORKS.md](HOW-IT-WORKS.md))*
 
 Qué hubo que cambiar para que el juego corra en una Xbox, y por qué. Para construirlo, lee mejor
-[INSTALL.es.md](INSTALL.es.md). El port **sigue en desarrollo**: esto describe la versión 0.4.0.
+[INSTALL.es.md](INSTALL.es.md). Esto describe la versión 0.4.0.
 
 ## La forma del problema
 

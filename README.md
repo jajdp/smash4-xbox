@@ -6,11 +6,9 @@ The game draws with Vulkan, the console only speaks **Direct3D 12**, and Mesa's 
 
 *(Español: [README.es.md](README.es.md))*
 
-> [!WARNING]
-> **Work in progress.** This port is still being developed: **expect bugs and performance problems.** What is certain is
-> that it runs on the real thing: it has been tested on an **Xbox Series X** and on an **Xbox Series S**. What was
-> measured on each, and what is known to be missing, is right below. If something breaks for you,
-> [open an issue](../../issues).
+> [!NOTE]
+> **It can be played**, on an **Xbox Series X** and on an **Xbox Series S**, and it is not perfect. What was measured on
+> each, and what is known to be missing, is right below. If something breaks for you, [open an issue](../../issues).
 
 ## Where it stands
 

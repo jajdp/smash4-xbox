@@ -2,8 +2,8 @@
 
 *(Español: [HOW-IT-WORKS.es.md](HOW-IT-WORKS.es.md))*
 
-What had to change so that the game runs on an Xbox, and why. To build it, read [INSTALL.md](INSTALL.md) instead. The port is a
-**work in progress**: this describes version 0.4.0.
+What had to change so that the game runs on an Xbox, and why. To build it, read [INSTALL.md](INSTALL.md) instead. This
+describes version 0.4.0.
 
 ## The shape of the problem
 

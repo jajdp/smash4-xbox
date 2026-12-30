@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.2 — 2026-12-30
+
+* **The front page and the guide no longer say “work in progress”: the game can be played**, on a Series X and on a Series S. What is
+  missing is still listed in the README. The recipe is the same.
+
 ## 0.4.1 — 2026-12-27
 
 * **The download now says the same as the front page.** The Series S has been played with a controller and its music heard;

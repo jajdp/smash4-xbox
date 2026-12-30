@@ -5,8 +5,7 @@
 De una carpeta vacía al juego en la consola. Todos los pasos se siguieron así, de la descarga al primer combate, antes de
 publicarlos. En un PC de 24 hilos, los pasos 2 a 5 tardan unos 16 minutos; casi todo va solo.
 
-Esto **sigue en desarrollo**. Si un paso no hace lo que dice esta página, es un fallo: [abre un issue](../../../issues) con el
-archivo que te indique.
+Si un paso no hace lo que dice esta página, es un fallo: [abre un issue](../../../issues) con el archivo que te indique.
 
 ## 1. Lo que hace falta en el PC
 

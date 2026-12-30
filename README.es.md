@@ -6,11 +6,9 @@ El juego dibuja con Vulkan, la consola solo entiende **Direct3D 12**, y en medio
 
 *(English: [README.md](README.md))*
 
-> [!WARNING]
-> **Sigue en desarrollo (*work in progress*).** Este port aún no está terminado: **puede haber fallos y problemas de
-> rendimiento.** Lo que sí es seguro es que corre en la consola de verdad: está probado en una **Xbox Series X** y en una
-> **Xbox Series S**. Lo que se midió en cada una, y lo que se sabe que falta, está justo debajo. Si algo te falla,
-> [abre un issue](../../issues).
+> [!NOTE]
+> **Se puede jugar**, en una **Xbox Series X** y en una **Xbox Series S**, y no es perfecto. Lo que se midió en cada una, y
+> lo que se sabe que falta, está justo debajo. Si algo te falla, [abre un issue](../../issues).
 
 ## En qué punto está
 

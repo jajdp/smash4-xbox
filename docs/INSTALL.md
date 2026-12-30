@@ -5,8 +5,7 @@
 From an empty folder to the game on the console. Every step here was followed that way, from the download to a first match, before
 publishing it. On a 24-thread PC, steps 2 to 5 take about 16 minutes; most of it needs nobody in front.
 
-This is a **work in progress**. If a step does not do what this page says, that is a bug: [open an issue](../../../issues)
-with the file it points you to.
+If a step does not do what this page says, that is a bug: [open an issue](../../../issues) with the file it points you to.
 
 ## 1. What the PC needs
 
